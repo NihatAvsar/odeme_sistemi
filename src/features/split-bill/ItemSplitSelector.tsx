@@ -15,10 +15,9 @@ export function ItemSplitSelector({ items, onConfirm, loading = false }: Props) 
 
   const selectedItems = useMemo(
     () =>
-      Object.entries(selected)
-        .filter(([, quantity]) => quantity > 0)
-        .map(([id, quantity]) => ({ id, quantity })),
-    [selected],
+      items.map(item => ({ id: item.id, quantity: Math.max(0, Math.min(selected[item.id] ?? 0, item.quantity - (item.paidQuantity ?? 0))) }))
+        .filter(item => item.quantity > 0),
+    [items, selected],
   );
 
   const total = useMemo(() => calculateSelectedAmount(items, selectedItems), [items, selectedItems]);
@@ -41,8 +40,8 @@ export function ItemSplitSelector({ items, onConfirm, loading = false }: Props) 
 
       <div className="space-y-3">
         {items.map((item) => {
-          const selectedQty = selected[item.id] ?? 0;
-          const remaining = item.quantity - (item.paidQuantity ?? 0);
+          const remaining = Math.max(0, item.quantity - (item.paidQuantity ?? 0));
+          const selectedQty = Math.min(selected[item.id] ?? 0, remaining);
           const paid = remaining === 0;
 
           return (
@@ -63,6 +62,7 @@ export function ItemSplitSelector({ items, onConfirm, loading = false }: Props) 
               <div className="flex items-center justify-between gap-2 sm:justify-end">
                 <button
                   type="button"
+                  aria-label={item.name + " seçimini azalt"}
                   onClick={() => changeQty(item, -1)}
                   disabled={selectedQty === 0 || paid}
                   className="h-12 w-12 rounded-full border border-slate-300 bg-white text-lg font-semibold shadow-sm disabled:cursor-not-allowed disabled:opacity-40"
@@ -74,6 +74,7 @@ export function ItemSplitSelector({ items, onConfirm, loading = false }: Props) 
 
                 <button
                   type="button"
+                  aria-label={item.name + " seçimini artır"}
                   onClick={() => changeQty(item, 1)}
                   disabled={paid || selectedQty >= remaining}
                   className="h-12 w-12 rounded-full bg-black text-lg font-semibold text-white shadow-sm disabled:cursor-not-allowed disabled:opacity-40"
@@ -88,10 +89,11 @@ export function ItemSplitSelector({ items, onConfirm, loading = false }: Props) 
 
       <div className="mt-6 rounded-3xl bg-slate-950 p-4 text-white">
         <div className="flex items-center justify-between">
-          <span className="text-sm text-white/65">Seçilen toplam</span>
+          <span className="text-sm text-white/65">Seçilen ürünlerin menü fiyatı</span>
           <span className="text-lg font-semibold">{formatMoney(total)}</span>
         </div>
 
+        <p className="mt-2 text-xs text-white/70">İndirimler ve önceki ödemeler hesaba katılarak ödeyeceğiniz tutar bir sonraki adımda gösterilir.</p>
         <div className="mt-4 flex gap-2">
           <button
             type="button"

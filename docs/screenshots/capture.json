@@ -1,0 +1,61 @@
+{
+  "source": "Real Chromium; isolated synthetic restaurant fixture; no live provider",
+  "screenshots": [
+    {
+      "file": "mobile-menu.png",
+      "width": 390,
+      "height": 844,
+      "sha256": "f1d40af5b5bda17e3beb3a3f1a33a570743e0a5ca669a035eb74c4bcd66bae4b",
+      "scenario": "tests/browser/checkout-close.spec.ts"
+    },
+    {
+      "file": "mobile-checkout.png",
+      "width": 390,
+      "height": 874,
+      "sha256": "deff96d7e57c945f49acf3feed13b86c33ad26b02d4e1836963ae316f9956cb8",
+      "scenario": "tests/browser/checkout-close.spec.ts"
+    },
+    {
+      "file": "operations-dashboard.png",
+      "width": 1365,
+      "height": 860,
+      "sha256": "2b172ed270085668967af414c846d2ce41f6b70be9b9b95476a41fcd8352338b",
+      "scenario": "tests/browser/checkout-close.spec.ts"
+    },
+    {
+      "file": "kitchen-board.png",
+      "width": 1365,
+      "height": 860,
+      "sha256": "2d30b2d41529bac4917709769b2681c80ca3d6aefafc00322cb69f1d7ea323db",
+      "scenario": "tests/browser/checkout-close.spec.ts"
+    },
+    {
+      "file": "cashier-day-close.png",
+      "width": 1365,
+      "height": 1864,
+      "sha256": "44c4403720318b0d35ed4d8105ed0dcc72e36f72b57f5c1a35939ca2f10ecbc4",
+      "scenario": "tests/browser/checkout-close.spec.ts"
+    },
+    {
+      "file": "mobile-options.png",
+      "width": 390,
+      "height": 844,
+      "sha256": "1e67a32f654ca4050c71dcfffa24929fd16e5e99a5269a30cebfbe4fb6039e31",
+      "scenario": "tests/browser/menu-options.spec.ts"
+    },
+    {
+      "file": "mobile-register.png",
+      "width": 358,
+      "height": 591,
+      "sha256": "5da7e339f24b334e9c9601336b44d9f8ddb4872276dd59c6743adb93ffc46580",
+      "scenario": "tests/browser/register-partial.spec.ts"
+    },
+    {
+      "file": "staff-roster.png",
+      "width": 1365,
+      "height": 920,
+      "sha256": "a73d5df46ba5fbb0f0697eebddaf128ad54962a6af986fe11564ad231bedf2f4",
+      "scenario": "tests/browser/staff-directory.spec.ts"
+    }
+  ]
+}

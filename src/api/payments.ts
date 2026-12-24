@@ -1,36 +1,46 @@
 import { fetchJSON } from './client';
-
+import type { SelectedItem } from '../types/billing';
 export type PaymentType = 'FULL_BILL' | 'ITEM_SPLIT' | 'AMOUNT_SPLIT' | 'TIP_ONLY';
-
-export type PaymentInitiateInput = {
+export type PaymentStatus = 'INITIATED' | 'PENDING' | 'SUCCESS' | 'FAILED' | 'CANCELLED' | 'REFUNDED';
+export type QuoteInput = {
   orderId: string;
   type: PaymentType;
-  amount: number;
+  amount?: number;
   tipAmount?: number;
-  payerName?: string;
   payerCount?: number;
+  metadata?: { selectedItems: SelectedItem[] };
+};
+export type CheckoutMode = 'TEST' | 'LIVE' | 'DISABLED';
+export type PaymentQuote = {
+  checkoutMode: CheckoutMode;
+  amount: number;
+  tipAmount: number;
+  total: number;
+  currency: string;
+  amountMinor: number;
+  tipMinor: number;
+  totalMinor: number;
+};
+export type PaymentInitiateInput = QuoteInput & {
+  amount: number;
   idempotencyKey: string;
-  metadata?: Record<string, unknown>;
+  checkoutMode: Exclude<CheckoutMode, 'DISABLED'>;
 };
-
-export type PaymentConfirmInput = {
-  paymentId: string;
-  providerRef?: string;
+export type PaymentReceipt = {
+  id: string;
+  status: PaymentStatus;
+  amount: string | number;
+  tipAmount: string | number;
+  currency: string;
+  isTest?: boolean;
+  provider?: string;
 };
-
-export async function initiatePayment(input: PaymentInitiateInput) {
-  return fetchJSON<{ payment: { id: string }; intent: { providerRef: string; status: string; redirectUrl?: string } }>(
-    '/api/payments/initiate',
-    {
-      method: 'POST',
-      body: JSON.stringify(input),
-    },
-  );
-}
-
-export async function confirmPayment(input: PaymentConfirmInput) {
-  return fetchJSON('/api/payments/confirm', {
-    method: 'POST',
-    body: JSON.stringify(input),
-  });
-}
+type Initiated = { payment: PaymentReceipt; intent: { status: string; redirectUrl?: string | null } };
+export const quotePayment = (input: QuoteInput) =>
+  fetchJSON<PaymentQuote>('/api/payments/quote', { method: 'POST', body: JSON.stringify(input) });
+export const initiatePayment = (input: PaymentInitiateInput) =>
+  fetchJSON<Initiated>('/api/payments/initiate', { method: 'POST', body: JSON.stringify(input) });
+export const confirmPayment = (input: { paymentId: string }) =>
+  fetchJSON<PaymentReceipt>('/api/payments/confirm', { method: 'POST', body: JSON.stringify(input) });
+export const getPaymentStatus = (paymentId: string) =>
+  fetchJSON<PaymentReceipt>(`/api/payments/${encodeURIComponent(paymentId)}/status`, { cache: 'no-store' });

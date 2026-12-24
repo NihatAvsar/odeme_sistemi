@@ -1,0 +1,35 @@
+name: Database migration proof
+on:
+  push:
+    paths: ['prisma/**', 'tools/prove-database.sh', 'prisma.config.ts', 'server/scripts/**', 'server/src/lib/**', 'server/src/seed.ts', 'server/package*.json', 'package*.json', '.github/workflows/database.yml']
+  pull_request:
+    paths: ['prisma/**', 'tools/prove-database.sh', 'prisma.config.ts', 'server/scripts/**', 'server/src/lib/**', 'server/src/seed.ts', 'server/package*.json', 'package*.json', '.github/workflows/database.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  migration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['mariadb:11.8', 'mysql:8.4']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            server/package-lock.json
+      - run: npm ci && npm --prefix server ci
+      - name: Generate client (no DB connection)
+        env:
+          DATABASE_URL: mysql://placeholder@127.0.0.1:1/generate_only
+        run: npm --prefix server run prisma:generate
+      - name: Exercise actual clean, populated, drifted and blocked migrations over verified TLS
+        env:
+          ENGINE: ${{ matrix.image }}
+        run: bash tools/prove-database.sh "$ENGINE"

@@ -1,5 +1,4 @@
 import { fetchJSON } from './client';
-import { getAdminSecret } from './admin-auth';
 
 export type RestaurantSettingsDto = {
   id: string;
@@ -20,29 +19,23 @@ export type PromotionDto = {
 };
 
 export async function getAdminSettings() {
-  return fetchJSON<RestaurantSettingsDto>('/api/admin/settings', {
-    headers: { 'x-admin-secret': getAdminSecret() },
-  });
+  return fetchJSON<RestaurantSettingsDto>('/api/admin/settings');
 }
 
 export async function updateAdminSettings(input: Partial<RestaurantSettingsDto>) {
   return fetchJSON<RestaurantSettingsDto>('/api/admin/settings', {
     method: 'PATCH',
-    headers: { 'x-admin-secret': getAdminSecret() },
     body: JSON.stringify(input),
   });
 }
 
 export async function getAdminPromotions() {
-  return fetchJSON<PromotionDto[]>('/api/admin/promotions', {
-    headers: { 'x-admin-secret': getAdminSecret() },
-  });
+  return fetchJSON<PromotionDto[]>('/api/admin/promotions');
 }
 
 export async function createAdminPromotion(input: Partial<PromotionDto> & { name: string; discountValue: number }) {
   return fetchJSON<PromotionDto>('/api/admin/promotions', {
     method: 'POST',
-    headers: { 'x-admin-secret': getAdminSecret() },
     body: JSON.stringify(input),
   });
 }
@@ -50,7 +43,6 @@ export async function createAdminPromotion(input: Partial<PromotionDto> & { name
 export async function updateAdminPromotion(id: string, input: Partial<PromotionDto>) {
   return fetchJSON<PromotionDto>(`/api/admin/promotions/${id}`, {
     method: 'PATCH',
-    headers: { 'x-admin-secret': getAdminSecret() },
     body: JSON.stringify(input),
   });
 }

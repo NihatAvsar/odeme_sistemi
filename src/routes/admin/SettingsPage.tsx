@@ -1,17 +1,15 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { createAdminPromotion, getAdminPromotions, getAdminSettings, updateAdminPromotion, updateAdminSettings, type PromotionDto, type RestaurantSettingsDto } from '../../api/admin-settings';
+import { createAdminPromotion, getAdminPromotions, updateAdminPromotion, type PromotionDto } from '../../api/admin-settings';
 import { adminButtonClass, adminPageClass, adminSecondaryButtonClass, adminSectionClass } from './admin-theme';
 
 export function SettingsPage() {
-  const [settings, setSettings] = useState<RestaurantSettingsDto | null>(null);
   const [promotions, setPromotions] = useState<PromotionDto[]>([]);
   const [promoName, setPromoName] = useState('');
   const [promoCode, setPromoCode] = useState('');
   const [promoValue, setPromoValue] = useState('10');
 
   const refresh = async () => {
-    setSettings(await getAdminSettings());
     setPromotions(await getAdminPromotions());
   };
 
@@ -24,26 +22,14 @@ export function SettingsPage() {
       <div className="flex items-center justify-between">
         <div>
           <p className="text-sm font-medium uppercase tracking-[0.2em] text-brand-700">Admin / Ayarlar</p>
-          <h1 className="mt-2 text-3xl font-semibold">Servis Ücreti ve Kampanyalar</h1>
+          <h1 className="mt-2 text-3xl font-semibold">Ödeme Politikası ve Kampanyalar</h1>
         </div>
         <Link to="/admin/dashboard" className={adminSecondaryButtonClass}>Dashboard</Link>
       </div>
 
       <section className={adminSectionClass}>
-        <h2 className="text-lg font-semibold">Servis Ücreti</h2>
-        {settings ? (
-          <div className="mt-4 grid gap-3 md:grid-cols-4">
-            <label className="text-sm">Aktif
-              <input type="checkbox" checked={settings.isServiceFeeEnabled} onChange={(e) => setSettings({ ...settings, isServiceFeeEnabled: e.target.checked })} className="ml-2" />
-            </label>
-            <select value={settings.serviceFeeType} onChange={(e) => setSettings({ ...settings, serviceFeeType: e.target.value as 'PERCENT' | 'FIXED' })} className="rounded-xl border px-3 py-2">
-              <option value="PERCENT">Yüzde</option>
-              <option value="FIXED">Sabit</option>
-            </select>
-            <input value={String(settings.serviceFeeValue)} onChange={(e) => setSettings({ ...settings, serviceFeeValue: e.target.value })} className="rounded-xl border px-3 py-2" />
-            <button type="button" onClick={() => void updateAdminSettings(settings).then(setSettings)} className={adminButtonClass}>Kaydet</button>
-          </div>
-        ) : null}
+        <h2 className="text-lg font-semibold">Hesaba otomatik ücret eklenmez</h2>
+        <p className="mt-2 text-sm text-slate-600">Yeni siparişlerde servis veya kuver bedeli alınmaz. Bahşiş ayrı gösterilir ve yalnızca müşteri seçerse ödemeye eklenir.</p>
       </section>
 
       <section className={adminSectionClass}>

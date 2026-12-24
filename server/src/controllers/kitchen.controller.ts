@@ -1,77 +1,80 @@
 import { Router } from 'express';
+import type { KitchenStatus } from '@prisma/client';
+import { updateKitchenTicket } from '../services/order-approval.service.js';
+import { publishVisitCleanup } from '../services/visit-completion.js';
+import { OrderWorkflowError } from '../services/order-pricing.js';
+import { kitchenTicketSelect, kitchenTicketDto } from '../lib/kitchen-ticket.js';
 import { prisma } from '../lib/prisma.js';
-import { hasAdminAuth } from '../middleware/admin-auth.js';
+import { staffOf } from '../middleware/admin-auth.js';
 import { realtimeGateway } from '../lib/realtime.js';
 import { getAuditRequestContext, writeAuditLog } from '../lib/audit.js';
 import { validate } from '../middleware/validate.js';
 import { kitchenTicketUpdateBody, params } from '../schemas/api.js';
 
 export const kitchenRouter = Router();
-
 kitchenRouter.get('/tickets', async (req, res, next) => {
-  if (!hasAdminAuth(req, res)) return;
   try {
     const tickets = await prisma.orderItem.findMany({
-      where: { kitchenStatus: { notIn: ['SERVED', 'CANCELLED'] } },
-      orderBy: { createdAt: 'asc' },
-      include: {
-        order: {
-          include: {
-            session: { include: { table: true } },
-          },
-        },
+      where: {
+        order: { restaurantId: staffOf(req).restaurantId },
+        kitchenStatus: { notIn: ['SERVED', 'CANCELLED'] },
       },
+      select: kitchenTicketSelect,
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
-
-    res.json(tickets);
-  } catch (error) {
-    next(error);
+    res.json(tickets.map(kitchenTicketDto));
+  } catch (e) {
+    next(e);
   }
 });
-
-kitchenRouter.patch('/tickets/:orderItemId', validate({ params: params.orderItemId, body: kitchenTicketUpdateBody }), async (req, res, next) => {
-  if (!hasAdminAuth(req, res)) return;
-  try {
-    const orderItemId = String(req.params.orderItemId);
-    const { status } = req.body as { status?: 'NEW' | 'PREPARING' | 'READY' | 'SERVED' | 'CANCELLED' };
-    if (!status || !['NEW', 'PREPARING', 'READY', 'SERVED', 'CANCELLED'].includes(status)) {
-      res.status(400).json({ message: 'Invalid kitchen status' });
-      return;
+kitchenRouter.patch(
+  '/tickets/:orderItemId',
+  validate({ params: params.orderItemId, body: kitchenTicketUpdateBody }),
+  async (req, res, next) => {
+    try {
+      const orderItemId = String(req.params.orderItemId),
+        staff = staffOf(req);
+      const { status, expectedStatus } = req.body as { status: KitchenStatus; expectedStatus: KitchenStatus };
+      const link = await prisma.orderItem.findFirst({
+        where: { id: orderItemId, order: { restaurantId: staff.restaurantId } },
+        select: { order: { select: { sessionId: true } } },
+      });
+      if (!link) {
+        res.status(404).json({ message: 'Mutfak fişi bulunamadı.' });
+        return;
+      }
+      const { item, changed, before, cleaning, tableId } = await updateKitchenTicket({
+        orderItemId,
+        restaurantId: staff.restaurantId,
+        sessionId: link.order.sessionId,
+        status,
+        expectedStatus,
+      });
+      if (changed) {
+        if (cleaning) publishVisitCleanup(staff.restaurantId, tableId);
+        realtimeGateway.emitToTable(tableId, 'kitchen.ticket.updated', { tableId });
+        realtimeGateway.emitToRestaurant(staff.restaurantId, 'kitchen.ticket.updated', {
+          restaurantId: staff.restaurantId,
+          orderItemId,
+          status,
+        });
+        await writeAuditLog({
+          restaurantId: staff.restaurantId,
+          actorId: staff.id,
+          action: 'kitchen.ticket.update',
+          entityType: 'OrderItem',
+          entityId: item.id,
+          payload: { before: { kitchenStatus: before }, after: { kitchenStatus: status } },
+          ...getAuditRequestContext(req),
+        });
+      }
+      res.json(kitchenTicketDto(item));
+    } catch (e) {
+      if (e instanceof OrderWorkflowError) {
+        res.status(e.status).json({ message: e.message });
+        return;
+      }
+      next(e);
     }
-
-    const existing = await prisma.orderItem.findUnique({
-      where: { id: orderItemId },
-      include: { order: true },
-    }) as any;
-
-    if (!existing) {
-      res.status(404).json({ message: 'Order item not found' });
-      return;
-    }
-
-    const item = await prisma.orderItem.update({
-      where: { id: orderItemId },
-      data: { kitchenStatus: status },
-      include: { order: true },
-    }) as any;
-
-    await writeAuditLog({
-      restaurantId: item.order.restaurantId,
-      action: 'kitchen.ticket.update',
-      entityType: 'OrderItem',
-      entityId: item.id,
-      payload: { before: { kitchenStatus: existing.kitchenStatus }, after: { kitchenStatus: status } },
-      ...getAuditRequestContext(req),
-    });
-
-    realtimeGateway.emitToRestaurant(item.order.restaurantId, 'kitchen.ticket.updated', {
-      restaurantId: item.order.restaurantId,
-      orderItemId: item.id,
-      status,
-    });
-
-    res.json(item);
-  } catch (error) {
-    next(error);
-  }
-});
+  },
+);

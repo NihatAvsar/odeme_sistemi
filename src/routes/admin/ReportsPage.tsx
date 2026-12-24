@@ -1,202 +1,255 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import {
-  getDailyRevenue,
-  getPaymentMethods,
-  getProductSales,
-  getReportSummary,
-  getTablePerformance,
-  type DailyRevenueDto,
-  type PaymentMethodDto,
-  type ProductSalesDto,
-  type ReportSummaryDto,
-  type TablePerformanceDto,
-} from '../../api/admin-reports';
+import { getReportOverview, type ReportOverviewDto, type ReportRange } from '../../api/admin-reports';
+import { todayInTurkey } from '../../features/closing/closing-display';
 import { formatMoney } from '../../functions/currency';
 
 type Preset = 'today' | 'yesterday' | '7days' | '30days' | 'custom';
-
-function toInputDate(date: Date) {
-  return date.toISOString().slice(0, 10);
+const presets: [Preset, string][] = [
+  ['today', 'Bugün'],
+  ['yesterday', 'Dün'],
+  ['7days', 'Son 7 Gün'],
+  ['30days', 'Son 30 Gün'],
+  ['custom', 'Özel Aralık'],
+];
+function rangeFor(preset: Preset): ReportRange {
+  const today = todayInTurkey();
+  const shift = (n: number) =>
+    new Date(Date.parse(today + 'T00:00:00Z') + 86_400_000 * n).toISOString().slice(0, 10);
+  return {
+    from: shift(preset === 'yesterday' ? -1 : preset === '7days' ? -6 : preset === '30days' ? -29 : 0),
+    to: shift(preset === 'yesterday' ? -1 : 0),
+  };
 }
+const prettyDay = (d: string) => d.split('-').reverse().join('.');
+const sameRange = (a: ReportRange, b: ReportRange) => a.from === b.from && a.to === b.to;
 
-function rangeForPreset(preset: Preset) {
-  const now = new Date();
-  const end = new Date(now);
-  end.setHours(23, 59, 59, 999);
-  const start = new Date(now);
-  start.setHours(0, 0, 0, 0);
-
-  if (preset === 'yesterday') {
-    start.setDate(start.getDate() - 1);
-    end.setDate(end.getDate() - 1);
-  }
-
-  if (preset === '7days') start.setDate(start.getDate() - 6);
-  if (preset === '30days') start.setDate(start.getDate() - 29);
-
-  return { from: toInputDate(start), to: toInputDate(end) };
+function validRange(r: ReportRange) {
+  if (!r.from || !r.to || r.from > r.to || r.from < '2017-01-01' || r.to > todayInTurkey()) return false;
+  const first = Date.parse(r.from + 'T00:00:00Z'),
+    last = Date.parse(r.to + 'T00:00:00Z');
+  return Number.isFinite(first) && Number.isFinite(last) && last - first <= 92 * 86_400_000;
 }
-
-function toApiRange(from: string, to: string) {
-  const start = new Date(from);
-  start.setHours(0, 0, 0, 0);
-  const end = new Date(to);
-  end.setHours(23, 59, 59, 999);
-  return { from: start.toISOString(), to: end.toISOString() };
-}
+type ReportState =
+  | { kind: 'loading' }
+  | { kind: 'ready'; data: ReportOverviewDto; range: ReportRange }
+  | { kind: 'failed'; message: string };
 
 export function ReportsPage() {
-  const initialRange = useMemo(() => rangeForPreset('today'), []);
+  const [requested, setRequested] = useState<ReportRange>(() => rangeFor('today'));
+  const [draft, setDraft] = useState<ReportRange>(requested);
   const [preset, setPreset] = useState<Preset>('today');
-  const [from, setFrom] = useState(initialRange.from);
-  const [to, setTo] = useState(initialRange.to);
-  const [summary, setSummary] = useState<ReportSummaryDto | null>(null);
-  const [dailyRevenue, setDailyRevenue] = useState<DailyRevenueDto[]>([]);
-  const [productSales, setProductSales] = useState<ProductSalesDto[]>([]);
-  const [tablePerformance, setTablePerformance] = useState<TablePerformanceDto[]>([]);
-  const [paymentMethods, setPaymentMethods] = useState<PaymentMethodDto[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  const loadReports = async (rangeFrom = from, rangeTo = to) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const range = toApiRange(rangeFrom, rangeTo);
-      const [summaryData, dailyData, productsData, tablesData, methodsData] = await Promise.all([
-        getReportSummary(range),
-        getDailyRevenue(range),
-        getProductSales(range),
-        getTablePerformance(range),
-        getPaymentMethods(range),
-      ]);
-      setSummary(summaryData);
-      setDailyRevenue(dailyData);
-      setProductSales(productsData);
-      setTablePerformance(tablesData);
-      setPaymentMethods(methodsData);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Raporlar yüklenemedi');
-    } finally {
-      setLoading(false);
-    }
-  };
+  const [state, setState] = useState<ReportState>({ kind: 'loading' });
+  const [inputError, setInputError] = useState('');
 
   useEffect(() => {
-    void loadReports();
-  }, []);
+    const ac = new AbortController();
+    setState({ kind: 'loading' });
+    void getReportOverview(requested, ac.signal)
+      .then((data) => {
+        if (!ac.signal.aborted) setState({ kind: 'ready', data, range: requested });
+      })
+      .catch((e: unknown) => {
+        if (!ac.signal.aborted)
+          setState({ kind: 'failed', message: e instanceof Error ? e.message : 'Rapor yüklenemedi.' });
+      });
+    return () => ac.abort();
+  }, [requested]);
 
-  const selectPreset = (nextPreset: Preset) => {
-    setPreset(nextPreset);
-    if (nextPreset === 'custom') return;
-    const nextRange = rangeForPreset(nextPreset);
-    setFrom(nextRange.from);
-    setTo(nextRange.to);
-    void loadReports(nextRange.from, nextRange.to);
-  };
-
+  function apply(range: ReportRange) {
+    if (!validRange(range)) {
+      setInputError(
+        '2017’den bugüne, geçerli bir başlangıç ve bitiş seçin. Bir rapor en fazla 93 gün olabilir.',
+      );
+      return;
+    }
+    setInputError('');
+    setRequested({ ...range });
+  }
+  function choose(p: Preset) {
+    setPreset(p);
+    setInputError('');
+    if (p === 'custom') return;
+    const range = rangeFor(p);
+    setDraft(range);
+    apply(range);
+  }
+  function change(field: 'from' | 'to', value: string) {
+    setDraft((current) => ({ ...current, [field]: value }));
+    setPreset('custom');
+    setInputError('');
+  }
   return (
     <main className="mx-auto max-w-7xl p-4 md:p-8">
-      <div className="mb-6 flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+      <header className="mb-6 flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-2xl font-semibold">Raporlar</h1>
-          <p className="text-sm text-slate-500">Ciro, ürün satışları, masa performansı ve ödeme türleri</p>
+          <p className="mt-1 max-w-3xl text-sm text-slate-600">
+            Türkiye saatiyle kaydedilen TL tahsilatları. Deneme ödemeleri, iade durumundaki ödemeler ve
+            kaynağı doğrulanmamış kayıtlar toplam dışıdır.
+          </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Link to="/admin/dashboard" className="rounded-xl border px-3 py-2 text-sm font-medium">Dashboard</Link>
-          <Link to="/admin/table-actions" className="rounded-xl border px-3 py-2 text-sm font-medium">Masa İstekleri</Link>
+          <Link
+            to="/admin/closing"
+            className="rounded-xl bg-slate-900 px-3 py-2 text-sm font-medium text-white"
+          >
+            Gün sonu kontrolü
+          </Link>
+          <Link to="/admin/dashboard" className="rounded-xl border px-3 py-2 text-sm font-medium">
+            Genel bakış
+          </Link>
+          <Link to="/admin/table-actions" className="rounded-xl border px-3 py-2 text-sm font-medium">
+            Masa istekleri
+          </Link>
         </div>
-      </div>
-
-      <section className="mb-6 rounded-3xl bg-white p-4 shadow-sm ring-1 ring-slate-200">
+      </header>
+      <section
+        className="mb-5 rounded-3xl bg-white p-4 shadow-sm ring-1 ring-slate-200"
+        aria-label="Rapor dönemi seçimi"
+      >
         <div className="flex flex-wrap gap-2">
-          {([
-            ['today', 'Bugün'],
-            ['yesterday', 'Dün'],
-            ['7days', 'Son 7 Gün'],
-            ['30days', 'Son 30 Gün'],
-            ['custom', 'Özel Aralık'],
-          ] as Array<[Preset, string]>).map(([key, label]) => (
+          {presets.map(([key, label]) => (
             <button
               key={key}
               type="button"
-              onClick={() => selectPreset(key)}
-              className={`rounded-xl px-3 py-2 text-sm font-medium ${preset === key ? 'bg-black text-white' : 'border bg-white text-slate-700'}`}
+              onClick={() => choose(key)}
+              aria-pressed={preset === key}
+              className={
+                'rounded-xl px-3 py-2 text-sm font-medium ' +
+                (preset === key ? 'bg-slate-900 text-white' : 'border bg-white text-slate-700')
+              }
             >
               {label}
             </button>
           ))}
         </div>
-        <div className="mt-4 grid gap-3 md:grid-cols-[1fr_1fr_auto]">
-          <input
-            type="date"
-            value={from}
-            onChange={(e) => {
-              setPreset('custom');
-              setFrom(e.target.value);
-            }}
-            className="rounded-xl border px-3 py-2"
-          />
-          <input
-            type="date"
-            value={to}
-            onChange={(e) => {
-              setPreset('custom');
-              setTo(e.target.value);
-            }}
-            className="rounded-xl border px-3 py-2"
-          />
-          <button type="button" onClick={() => void loadReports()} className="rounded-xl bg-black px-4 py-2 text-sm font-medium text-white">
-            Raporu Getir
-          </button>
-        </div>
-      </section>
-
-      {error ? <div className="mb-4 rounded-2xl bg-rose-50 px-4 py-3 text-sm text-rose-700">{error}</div> : null}
-      {loading ? <p className="mb-4 text-sm text-slate-500">Raporlar yükleniyor...</p> : null}
-
-      <section className="grid gap-4 md:grid-cols-5">
-        <Stat label="Toplam Ciro" value={formatMoney(summary?.totalRevenue ?? 0)} />
-        <Stat label="Ödeme Sayısı" value={String(summary?.paymentCount ?? 0)} />
-        <Stat label="Ortalama Adisyon" value={formatMoney(summary?.averageCheck ?? 0)} />
-        <Stat label="İndirim" value={formatMoney(summary?.discountTotal ?? 0)} />
-        <Stat label="Servis" value={formatMoney(summary?.serviceFeeTotal ?? 0)} />
-      </section>
-
-      <div className="mt-6 grid gap-6 xl:grid-cols-2">
-        <ReportTable title="Günlük Ciro" empty="Bu aralıkta ciro yok.">
-          {dailyRevenue.map((row) => (
-            <TableRow key={row.date} cells={[row.date, String(row.paymentCount), formatMoney(row.totalRevenue)]} />
-          ))}
-        </ReportTable>
-
-        <ReportTable title="Ödeme Türleri" empty="Bu aralıkta ödeme yok.">
-          {paymentMethods.map((row) => (
-            <TableRow key={row.label} cells={[row.label, String(row.count), formatMoney(row.total)]} />
-          ))}
-        </ReportTable>
-
-        <ReportTable title="Ürün Satışları" empty="Bu aralıkta ürün satışı yok.">
-          {productSales.map((row) => (
-            <TableRow key={`${row.menuItemId ?? row.name}`} cells={[row.name, String(row.quantity), formatMoney(row.revenue)]} />
-          ))}
-        </ReportTable>
-
-        <ReportTable title="Masa Performansı" empty="Bu aralıkta masa performansı yok.">
-          {tablePerformance.map((row) => (
-            <TableRow
-              key={row.tableId}
-              cells={[
-                `Masa ${row.tableCode}${row.tableName ? ` - ${row.tableName}` : ''}`,
-                `${row.sessionCount} adisyon`,
-                formatMoney(row.revenue),
-                formatMoney(row.averageCheck),
-              ]}
+        <form
+          noValidate
+          className="mt-4 grid items-end gap-3 md:grid-cols-[1fr_1fr_auto]"
+          onSubmit={(e) => {
+            e.preventDefault();
+            apply(draft);
+          }}
+        >
+          <label className="grid gap-1 text-sm text-slate-700">
+            Başlangıç tarihi
+            <input
+              type="date"
+              value={draft.from}
+              min="2017-01-01"
+              max={todayInTurkey()}
+              onChange={(e) => change('from', e.target.value)}
+              className="min-w-0 rounded-xl border px-3 py-2"
             />
-          ))}
-        </ReportTable>
-      </div>
+          </label>
+          <label className="grid gap-1 text-sm text-slate-700">
+            Bitiş tarihi
+            <input
+              type="date"
+              value={draft.to}
+              min={draft.from || '2017-01-01'}
+              max={todayInTurkey()}
+              onChange={(e) => change('to', e.target.value)}
+              className="min-w-0 rounded-xl border px-3 py-2"
+            />
+          </label>
+          <button className="rounded-xl bg-slate-900 px-4 py-2 text-sm font-medium text-white">
+            Raporu getir
+          </button>
+        </form>
+        {inputError && (
+          <p role="alert" className="mt-3 text-sm text-rose-800">
+            {inputError}
+          </p>
+        )}
+      </section>
+      {state.kind === 'loading' && (
+        <p role="status" className="text-sm text-slate-600">
+          Rapor yükleniyor…
+        </p>
+      )}
+      {state.kind === 'failed' && (
+        <p role="alert" className="rounded-xl bg-rose-50 p-3 text-sm text-rose-800">
+          {state.message}
+        </p>
+      )}
+      {state.kind === 'ready' && (
+        <section aria-label="Getirilen rapor">
+          <div className="mb-4">
+            <h2 className="text-lg font-semibold">
+              Gösterilen dönem: {prettyDay(state.range.from)}
+              {state.range.to !== state.range.from ? ' – ' + prettyDay(state.range.to) : ''}
+            </h2>
+            {!sameRange(draft, state.range) && (
+              <p role="status" className="text-sm text-amber-900">
+                Tarih alanları değişti. Yeni dönemi görmek için Raporu getir’e basın.
+              </p>
+            )}
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <Stat
+              label="Adisyon tahsilatı (bahşiş hariç)"
+              value={formatMoney(state.data.summary.totalRevenue)}
+            />
+            <Stat label="Gönüllü bahşiş" value={formatMoney(state.data.summary.tipTotal)} />
+            <Stat label="Ödeme sayısı" value={String(state.data.summary.paymentCount)} />
+            <Stat label="Ödeme alan adisyon başına" value={formatMoney(state.data.summary.averageCheck)} />
+            <Stat
+              label="Kapanan adisyonların indirimi"
+              value={formatMoney(state.data.summary.discountTotal)}
+            />
+            <Stat
+              label="Kapanan adisyonlarda geçmiş servis bedeli"
+              value={formatMoney(state.data.summary.serviceFeeTotal)}
+            />
+          </div>
+          <div className="mt-6 grid gap-6 xl:grid-cols-2">
+            <ReportTable
+              title="Günlük tahsilat"
+              columns={['Gün', 'Ödeme', 'Adisyon tahsilatı', 'Bahşiş']}
+              rows={state.data.days.map((r) => ({
+                key: r.date,
+                values: [
+                  prettyDay(r.date),
+                  String(r.paymentCount),
+                  formatMoney(r.totalRevenue),
+                  formatMoney(r.tipTotal),
+                ],
+              }))}
+            />
+            <ReportTable
+              title="Ödeme türleri"
+              columns={['Yöntem', 'Ödeme', 'Adisyona uygulanan']}
+              rows={state.data.methods.map((r) => ({
+                key: r.provider + ':' + r.type,
+                values: [r.label, String(r.count), formatMoney(r.total)],
+              }))}
+            />
+            <ReportTable
+              title="Kapanan adisyonların ürünleri"
+              columns={['Ürün', 'Adet', 'İndirim öncesi tutar']}
+              rows={state.data.products.map((r) => ({
+                key: JSON.stringify([r.menuItemId, r.name]),
+                values: [r.name, String(r.quantity), formatMoney(r.revenue)],
+              }))}
+            />
+            <ReportTable
+              title="Masa performansı"
+              columns={['Masa', 'Ödeme alınan ziyaret', 'Adisyon tahsilatı', 'Ziyaret başına']}
+              rows={state.data.tables.map((r) => ({
+                key: r.tableId,
+                values: [
+                  'Masa ' + r.tableCode + (r.tableName ? ' · ' + r.tableName : ''),
+                  String(r.sessionCount),
+                  formatMoney(r.revenue),
+                  formatMoney(r.averageCheck),
+                ],
+              }))}
+            />
+          </div>
+        </section>
+      )}
     </main>
   );
 }
@@ -204,32 +257,63 @@ export function ReportsPage() {
 function Stat({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-3xl bg-white p-4 shadow-sm ring-1 ring-slate-200">
-      <p className="text-xs uppercase tracking-wide text-slate-500">{label}</p>
-      <p className="mt-2 text-xl font-semibold text-slate-900">{value}</p>
+      <p className="text-xs uppercase tracking-wide text-slate-600">{label}</p>
+      <p className="mt-2 text-xl font-semibold tabular-nums text-slate-900">{value}</p>
     </div>
   );
 }
 
-function ReportTable({ title, empty, children }: { title: string; empty: string; children: ReactNode }) {
-  const rows = Array.isArray(children) ? children.filter(Boolean) : children;
-  const isEmpty = Array.isArray(rows) ? rows.length === 0 : !rows;
-
+function ReportTable({
+  title,
+  columns,
+  rows,
+}: {
+  title: string;
+  columns: string[];
+  rows: { key: string; values: string[] }[];
+}) {
   return (
-    <section className="rounded-3xl bg-white p-4 shadow-sm ring-1 ring-slate-200">
-      <h2 className="text-lg font-semibold">{title}</h2>
-      <div className="mt-4 overflow-x-auto">
-        {isEmpty ? <p className="text-sm text-slate-500">{empty}</p> : <div className="min-w-full divide-y divide-slate-100">{children}</div>}
-      </div>
+    <section className="min-w-0 rounded-3xl bg-white p-4 shadow-sm ring-1 ring-slate-200">
+      <h3 className="text-lg font-semibold">{title}</h3>
+      {!rows.length ? (
+        <p className="mt-3 text-sm text-slate-600">Bu dönemde kayıt yok.</p>
+      ) : (
+        <div className="mt-3 overflow-x-auto" tabIndex={0} role="region" aria-label={title + ' tablosu'}>
+          <table className="w-full border-collapse text-left text-sm">
+            <caption className="sr-only">{title}</caption>
+            <thead>
+              <tr>
+                {columns.map((c, i) => (
+                  <th
+                    key={c}
+                    scope="col"
+                    className={
+                      'border-b border-slate-200 px-2 py-2 text-xs text-slate-600 ' +
+                      (i === 0 ? '' : 'text-right')
+                    }
+                  >
+                    {c}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.key} className="border-b border-slate-100 last:border-0">
+                  <th scope="row" className="break-words px-2 py-2 font-medium">
+                    {r.values[0]}
+                  </th>
+                  {r.values.slice(1).map((v, i) => (
+                    <td key={i} className="whitespace-nowrap px-2 py-2 text-right tabular-nums">
+                      {v}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </section>
-  );
-}
-
-function TableRow({ cells }: { cells: string[] }) {
-  return (
-    <div className="grid gap-2 py-3 text-sm md:grid-cols-4">
-      {cells.map((cell, index) => (
-        <span key={`${cell}-${index}`} className={index === 0 ? 'font-medium text-slate-900' : 'text-slate-600'}>{cell}</span>
-      ))}
-    </div>
   );
 }

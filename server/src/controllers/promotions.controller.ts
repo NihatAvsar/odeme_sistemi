@@ -1,4 +1,6 @@
+import { isOpaqueToken } from '../auth/tokens.js';
 import { Router } from 'express';
+import { couponDiscountMinor } from '../services/order-pricing.js';
 import { prisma } from '../lib/prisma.js';
 import { validate } from '../middleware/validate.js';
 import { promotionValidateBody } from '../schemas/api.js';
@@ -17,11 +19,12 @@ promotionsRouter.post('/validate', validate({ body: promotionValidateBody }), as
       return;
     }
 
+    if(!isOpaqueToken(tableCode)){res.status(404).json({message:'Masa bulunamadı.'});return;}
     const table = await prisma.table.findFirst({
-      where: { OR: [{ code: tableCode }, { id: tableCode }] },
-      select: { restaurantId: true },
+      where: { qrToken:tableCode },
+      select: { restaurantId: true,qrToken:true },
     });
-    if (!table) {
+    if (!table || table.qrToken!==tableCode) {
       res.status(404).json({ valid: false, reason: 'Masa bulunamadı.' });
       return;
     }
@@ -62,8 +65,7 @@ promotionsRouter.post('/validate', validate({ body: promotionValidateBody }), as
       return;
     }
 
-    const value = Number(promo.discountValue);
-    const discount = Math.min(subtotalValue, promo.discountType === 'FIXED' ? value : subtotalValue * (value / 100));
+    const discount = couponDiscountMinor(Math.round(subtotalValue * 100), promo.discountType, promo.discountValue) / 100;
     res.json({ valid: true, reason: null, discount, code: promo.code, discountType: promo.discountType });
   } catch (error) {
     next(error);

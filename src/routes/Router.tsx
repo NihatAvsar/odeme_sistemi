@@ -1,5 +1,9 @@
+import { RouteRecovery } from './RouteRecovery';
 import { createBrowserRouter } from 'react-router-dom';
-import { useEffect, useState, type ReactNode } from 'react';
+import { AccountPage } from './admin/AccountPage';
+import { StaffDirectoryPage } from './admin/StaffDirectoryPage';
+import { StaffGate } from './admin/StaffGate';
+import { QrStart } from './QrStart';
 import { TablePage } from './table/TablePage';
 import { CheckoutPage } from './payments/CheckoutPage';
 import { PaymentSuccessPage } from './payments/PaymentSuccessPage';
@@ -11,59 +15,30 @@ import { PendingOrdersPage } from './admin/PendingOrdersPage';
 import { TableDetailPage } from './admin/TableDetailPage';
 import { SettingsPage } from './admin/SettingsPage';
 import { KitchenPage } from './admin/KitchenPage';
+import { PaymentReviewPage } from './admin/PaymentReviewPage';
+import { ClosingPage } from './admin/ClosingPage';
 import { ReportsPage } from './admin/ReportsPage';
 import { TableActionsPage } from './admin/TableActionsPage';
-import { clearAdminSession, hasAdminSession, requireAdminSecret } from '../api/admin-auth';
-
-function CustomerRoute({ children }: { children: ReactNode }) {
-  useEffect(() => {
-    clearAdminSession();
-  }, []);
-
-  return children;
-}
-
-function AdminRoute({ children }: { children: ReactNode }) {
-  const [authorized, setAuthorized] = useState(() => hasAdminSession());
-
-  useEffect(() => {
-    if (hasAdminSession()) {
-      setAuthorized(true);
-      return;
-    }
-
-    const secret = requireAdminSecret();
-    setAuthorized(Boolean(secret && hasAdminSession()));
-  }, []);
-
-  if (!authorized) {
-    return (
-      <main className="mx-auto flex min-h-screen max-w-xl items-center p-4">
-        <section className="w-full rounded-3xl bg-white p-6 text-center shadow-sm ring-1 ring-slate-200">
-          <h1 className="text-xl font-semibold text-slate-950">Admin girişi gerekli</h1>
-          <p className="mt-2 text-sm text-slate-500">Admin panelini açmak için şifre girmelisin.</p>
-        </section>
-      </main>
-    );
-  }
-
-  return children;
-}
-
-export const router = createBrowserRouter([
-  { path: '/', element: <CustomerRoute><TablePage /></CustomerRoute> },
-  { path: '/table/:tableCode', element: <CustomerRoute><TablePage /></CustomerRoute> },
-  { path: '/menu/:tableCode', element: <CustomerRoute><CustomerMenuPage /></CustomerRoute> },
-  { path: '/checkout', element: <CustomerRoute><CheckoutPage /></CustomerRoute> },
-  { path: '/checkout/success', element: <CustomerRoute><PaymentSuccessPage /></CustomerRoute> },
-  { path: '/admin/dashboard', element: <AdminRoute><DashboardPage /></AdminRoute> },
-  { path: '/admin/tables', element: <AdminRoute><TablesPage /></AdminRoute> },
-  { path: '/admin/pending-orders', element: <AdminRoute><PendingOrdersPage /></AdminRoute> },
-  { path: '/admin/settings', element: <AdminRoute><SettingsPage /></AdminRoute> },
-  { path: '/admin/kitchen', element: <AdminRoute><KitchenPage /></AdminRoute> },
-  { path: '/admin/reports', element: <AdminRoute><ReportsPage /></AdminRoute> },
-  { path: '/admin/table-actions', element: <AdminRoute><TableActionsPage /></AdminRoute> },
-  { path: '/admin/tables/:tableId', element: <AdminRoute><TableDetailPage /></AdminRoute> },
-  { path: '/admin/menu', element: <AdminRoute><AdminMenuPage /></AdminRoute> },
-  { path: '/admin/menu/:itemId/edit', element: <AdminRoute><AdminMenuPage /></AdminRoute> },
-]);
+const pages = [
+  { path: '/', element: <QrStart /> },
+  { path: '/table/:tableCode', element: <TablePage /> },
+  { path: '/menu/:tableCode', element: <CustomerMenuPage /> },
+  { path: '/checkout', element: <CheckoutPage /> },
+  { path: '/checkout/success', element: <PaymentSuccessPage /> },
+  { path: '/admin/account', element: <StaffGate><AccountPage /></StaffGate> },
+  { path: '/admin/staff', element: <StaffGate><StaffDirectoryPage /></StaffGate> },
+  { path: '/admin/dashboard', element: <StaffGate><DashboardPage /></StaffGate> },
+  { path: '/admin/tables', element: <StaffGate><TablesPage /></StaffGate> },
+  { path: '/admin/pending-orders', element: <StaffGate><PendingOrdersPage /></StaffGate> },
+  { path: '/admin/settings', element: <StaffGate><SettingsPage /></StaffGate> },
+  { path: '/admin/kitchen', element: <StaffGate><KitchenPage /></StaffGate> },
+  { path: '/admin/payment-review', element: <StaffGate><PaymentReviewPage /></StaffGate> },
+  { path: '/admin/closing', element: <StaffGate><ClosingPage /></StaffGate> },
+  { path: '/admin/reports', element: <StaffGate><ReportsPage /></StaffGate> },
+  { path: '/admin/table-actions', element: <StaffGate><TableActionsPage /></StaffGate> },
+  { path: '/admin/tables/:tableId', element: <StaffGate><TableDetailPage /></StaffGate> },
+  { path: '/admin/menu', element: <StaffGate><AdminMenuPage /></StaffGate> },
+  { path: '/admin/menu/:itemId/edit', element: <StaffGate><AdminMenuPage /></StaffGate> },
+  { path: '*', element: <RouteRecovery missing /> },
+];
+export const router = createBrowserRouter(pages.map(page => ({ ...page, errorElement: <RouteRecovery /> })));

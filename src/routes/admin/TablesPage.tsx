@@ -1,3 +1,4 @@
+import { useStaffIdentity } from '../../features/staff/StaffContext';
 // src/routes/admin/TablesPage.tsx
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
@@ -8,6 +9,8 @@ import { adminButtonClass, adminCardClass, adminPageClass, adminSecondaryButtonC
 import { getTableStatusLabel, getTableStatusStyles } from './table-status';
 
 export function TablesPage() {
+  const staff=useStaffIdentity();
+  const [createError,setCreateError]=useState('');
   const [tables, setTables] = useState<AdminTableDto[]>([]);
   const [createdTables, setCreatedTables] = useState<Array<{ id: string; code: string; name: string | null; qrToken: string }>>([]);
   const [count, setCount] = useState('1');
@@ -79,7 +82,7 @@ export function TablesPage() {
           <p className="mt-2 max-w-2xl text-sm text-slate-600">Dolu masalar üstte, boş masalar altta; durumlar renk ile hızlıca ayrılır.</p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Link to="/admin/menu" className={adminSecondaryButtonClass}>Menü</Link>
+          {staff.role==='OWNER' && <Link to="/admin/menu" className={adminSecondaryButtonClass}>Menü</Link>}
           <Link to="/admin/dashboard" className={adminSecondaryButtonClass}>Dashboard</Link>
           <button type="button" onClick={() => setPrintTables(sortedTables)} className={adminButtonClass}>
             Tüm QR Kodları Yazdır
@@ -114,21 +117,22 @@ export function TablesPage() {
         <StatCard label="Rezerve" value={summary.reserved} tone="amber" />
       </section>
 
-      <section className={adminSectionClass}>
+      {staff.role==='OWNER' && <section className={adminSectionClass}>
         <div className="flex flex-wrap items-end gap-3">
           <label className="flex flex-col text-sm text-slate-700">
             Masa sayısı
-            <input value={count} onChange={(e) => setCount(e.target.value)} className="mt-1 rounded-2xl border border-slate-200 bg-white/90 px-3 py-2.5 outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-200" />
+            <input type="number" min="1" max="50" value={count} onChange={(e) => setCount(e.target.value)} className="mt-1 rounded-2xl border border-slate-200 bg-white/90 px-3 py-2.5 outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-200" />
           </label>
           <label className="flex flex-col text-sm text-slate-700">
             Başlangıç kodu
-            <input value={startCode} onChange={(e) => setStartCode(e.target.value)} className="mt-1 rounded-2xl border border-slate-200 bg-white/90 px-3 py-2.5 outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-200" />
+            <input type="number" min="1" max="999999" value={startCode} onChange={(e) => setStartCode(e.target.value)} className="mt-1 rounded-2xl border border-slate-200 bg-white/90 px-3 py-2.5 outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-200" />
           </label>
           <button
             type="button"
             disabled={creating}
             onClick={async () => {
-              setCreating(true);
+              setCreateError('');setCreating(true);
+              try {
               const result = await createAdminTables({
                 count: Number(count) || 1,
                 startCode: startCode ? Number(startCode) : undefined,
@@ -137,14 +141,16 @@ export function TablesPage() {
               });
               setCreatedTables(result.tables);
               await getAdminTables().then(setTables);
-              setCreating(false);
+              } catch (error) {setCreateError(error instanceof Error?error.message:'Masalar oluşturulamadı.');}
+              finally {setCreating(false);}
             }}
             className={adminButtonClass}
           >
             {creating ? 'Oluşturuluyor...' : 'Masaları Çoğalt'}
           </button>
         </div>
-      </section>
+        {createError&&<p role="alert" className="mt-2 text-sm text-rose-700">{createError}</p>}
+      </section>}
 
       {createdTables.length > 0 ? (
         <div className="rounded-3xl border border-emerald-200/70 bg-emerald-50/80 p-4 text-sm text-emerald-900 shadow-sm ring-1 ring-emerald-100/80 backdrop-blur-md">

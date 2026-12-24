@@ -1,3 +1,4 @@
+import { staffOf } from '../middleware/admin-auth.js';
 import { Router } from 'express';
 import { prisma } from '../lib/prisma.js';
 import { realtimeGateway } from '../lib/realtime.js';
@@ -5,9 +6,10 @@ import { getAuditRequestContext, writeAuditLog } from '../lib/audit.js';
 
 export const adminMenuRouter = Router();
 
-adminMenuRouter.get('/', async (_req, res, next) => {
+adminMenuRouter.get('/', async (req, res, next) => {
   try {
     const items = await prisma.menuItem.findMany({
+      where:{restaurantId:staffOf(req).restaurantId},
       orderBy: { createdAt: 'desc' },
       include: {
         category: true,
@@ -22,9 +24,10 @@ adminMenuRouter.get('/', async (_req, res, next) => {
   }
 });
 
-adminMenuRouter.get('/categories', async (_req, res, next) => {
+adminMenuRouter.get('/categories', async (req, res, next) => {
   try {
     const categories = await prisma.menuCategory.findMany({
+      where:{restaurantId:staffOf(req).restaurantId},
       orderBy: { sortOrder: 'asc' },
       include: { restaurant: true },
     });
@@ -56,7 +59,7 @@ adminMenuRouter.put('/:itemId/options', async (req, res, next) => {
       }>;
     };
 
-    const item = await prisma.menuItem.findUnique({ where: { id: req.params.itemId } });
+    const item = await prisma.menuItem.findUnique({ where: { id: req.params.itemId, restaurantId: staffOf(req).restaurantId } });
     if (!item) {
       res.status(404).json({ message: 'Menu item not found' });
       return;
@@ -96,7 +99,7 @@ adminMenuRouter.put('/:itemId/options', async (req, res, next) => {
 
     realtimeGateway.emitToRestaurant(item.restaurantId, 'menu.updated', { restaurantId: item.restaurantId });
     const updated = await prisma.menuItem.findUnique({
-      where: { id: item.id },
+      where: { id: item.id, restaurantId: staffOf(req).restaurantId },
       include: { optionGroups: { orderBy: { sortOrder: 'asc' }, include: { options: { orderBy: { sortOrder: 'asc' } } } } },
     });
     res.json(updated);
@@ -107,7 +110,7 @@ adminMenuRouter.put('/:itemId/options', async (req, res, next) => {
 
 adminMenuRouter.post('/', async (req, res, next) => {
   try {
-    const { restaurantId, categoryId, name, description, imageUrl, price, currency = 'TRY', isActive = true, isOutOfStock = false, updatedBy } = req.body as {
+    const { restaurantId, categoryId, name, description, imageUrl, price, currency = 'TRY', isActive = true, isOutOfStock = false } = req.body as {
       restaurantId?: string;
       categoryId?: string | null;
       name?: string;
@@ -125,13 +128,8 @@ adminMenuRouter.post('/', async (req, res, next) => {
       return;
     }
 
-    const resolvedRestaurantId =
-      restaurantId ?? (await prisma.restaurant.findFirst({ orderBy: { createdAt: 'asc' } }))?.id;
-
-    if (!resolvedRestaurantId) {
-      res.status(400).json({ message: 'Restaurant not found' });
-      return;
-    }
+    const resolvedRestaurantId = staffOf(req).restaurantId;
+    if (restaurantId && restaurantId !== resolvedRestaurantId) { res.status(403).json({message:'Restoran uyuşmuyor.'}); return; }
 
     let resolvedCategoryId: string | null = null;
     if (categoryId && categoryId.trim().length > 0) {
@@ -161,13 +159,13 @@ adminMenuRouter.post('/', async (req, res, next) => {
         currency,
         isActive,
         isOutOfStock,
-        updatedBy,
+        updatedBy: staffOf(req).id,
       },
     });
 
     await writeAuditLog({
       restaurantId: resolvedRestaurantId,
-      actorId: updatedBy,
+      actorId: staffOf(req).id,
       action: 'menu.create',
       entityType: 'MenuItem',
       entityId: item.id,
@@ -184,7 +182,7 @@ adminMenuRouter.post('/', async (req, res, next) => {
 
 adminMenuRouter.patch('/:itemId', async (req, res, next) => {
   try {
-    const { name, description, imageUrl, price, currency, categoryId, isActive, updatedBy } = req.body as {
+    const { name, description, imageUrl, price, currency, categoryId, isActive } = req.body as {
       name?: string;
       description?: string | null;
       imageUrl?: string | null;
@@ -195,7 +193,7 @@ adminMenuRouter.patch('/:itemId', async (req, res, next) => {
       updatedBy?: string;
     };
 
-    const existing = await prisma.menuItem.findUnique({ where: { id: req.params.itemId } });
+    const existing = await prisma.menuItem.findUnique({ where: { id: req.params.itemId, restaurantId: staffOf(req).restaurantId } });
     if (!existing) {
       res.status(404).json({ message: 'Menu item not found' });
       return;
@@ -223,7 +221,7 @@ adminMenuRouter.patch('/:itemId', async (req, res, next) => {
     }
 
     const item = await prisma.menuItem.update({
-      where: { id: existing.id },
+      where: { id: existing.id, restaurantId: staffOf(req).restaurantId },
       data: {
         name,
         description,
@@ -232,13 +230,13 @@ adminMenuRouter.patch('/:itemId', async (req, res, next) => {
         currency,
         categoryId: resolvedCategoryId,
         isActive,
-        updatedBy,
+        updatedBy: staffOf(req).id,
       },
     });
 
     await writeAuditLog({
       restaurantId: item.restaurantId,
-      actorId: updatedBy,
+      actorId: staffOf(req).id,
       action: 'menu.update',
       entityType: 'MenuItem',
       entityId: item.id,
@@ -256,8 +254,8 @@ adminMenuRouter.patch('/:itemId', async (req, res, next) => {
 
 adminMenuRouter.patch('/:itemId/stock', async (req, res, next) => {
   try {
-    const { isOutOfStock, updatedBy } = req.body as { isOutOfStock?: boolean; updatedBy?: string };
-    const existing = await prisma.menuItem.findUnique({ where: { id: req.params.itemId } });
+    const { isOutOfStock } = req.body as { isOutOfStock?: boolean; updatedBy?: string };
+    const existing = await prisma.menuItem.findUnique({ where: { id: req.params.itemId, restaurantId: staffOf(req).restaurantId } });
 
     if (!existing) {
       res.status(404).json({ message: 'Menu item not found' });
@@ -265,16 +263,16 @@ adminMenuRouter.patch('/:itemId/stock', async (req, res, next) => {
     }
 
     const item = await prisma.menuItem.update({
-      where: { id: existing.id },
+      where: { id: existing.id, restaurantId: staffOf(req).restaurantId },
       data: {
         isOutOfStock: Boolean(isOutOfStock),
-        updatedBy,
+        updatedBy: staffOf(req).id,
       },
     });
 
     await writeAuditLog({
       restaurantId: item.restaurantId,
-      actorId: updatedBy,
+      actorId: staffOf(req).id,
       action: 'menu.stock',
       entityType: 'MenuItem',
       entityId: item.id,
@@ -292,8 +290,7 @@ adminMenuRouter.patch('/:itemId/stock', async (req, res, next) => {
 
 adminMenuRouter.delete('/:itemId', async (req, res, next) => {
   try {
-    const { updatedBy } = req.body as { updatedBy?: string };
-    const existing = await prisma.menuItem.findUnique({ where: { id: req.params.itemId } });
+    const existing = await prisma.menuItem.findUnique({ where: { id: req.params.itemId, restaurantId: staffOf(req).restaurantId } });
 
     if (!existing) {
       res.status(404).json({ message: 'Menu item not found' });
@@ -301,16 +298,16 @@ adminMenuRouter.delete('/:itemId', async (req, res, next) => {
     }
 
     const item = await prisma.menuItem.delete({
-      where: { id: existing.id },
+      where: { id: existing.id, restaurantId: staffOf(req).restaurantId },
     });
 
     await writeAuditLog({
       restaurantId: item.restaurantId,
-      actorId: updatedBy,
+      actorId: staffOf(req).id,
       action: 'menu.delete',
       entityType: 'MenuItem',
       entityId: item.id,
-      payload: { before: existing, deletedBy: updatedBy },
+      payload: { before: existing, deletedBy: staffOf(req).id },
       ...getAuditRequestContext(req),
     });
 

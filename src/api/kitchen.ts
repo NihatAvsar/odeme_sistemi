@@ -1,5 +1,4 @@
 import { fetchJSON } from './client';
-import { getAdminSecret } from './admin-auth';
 
 export type KitchenStatus = 'NEW' | 'PREPARING' | 'READY' | 'SERVED' | 'CANCELLED';
 
@@ -12,22 +11,17 @@ export type KitchenTicketDto = {
   kitchenStatus: KitchenStatus;
   createdAt: string;
   order: {
-    id: string;
-    restaurantId: string;
-    session: { table: { id: string; code: string; name?: string | null } };
+    session: { table: { code: string } };
   };
 };
 
 export async function getKitchenTickets() {
-  return fetchJSON<KitchenTicketDto[]>('/api/admin/kitchen/tickets', {
-    headers: { 'x-admin-secret': getAdminSecret() },
-  });
+  return fetchJSON<KitchenTicketDto[]>('/api/admin/kitchen/tickets');
 }
 
-export async function updateKitchenTicket(id: string, status: KitchenStatus) {
+export async function updateKitchenTicket(id: string, status: KitchenStatus, expectedStatus: KitchenStatus) {
   return fetchJSON<KitchenTicketDto>(`/api/admin/kitchen/tickets/${id}`, {
     method: 'PATCH',
-    headers: { 'x-admin-secret': getAdminSecret() },
-    body: JSON.stringify({ status }),
+    body: JSON.stringify({ status, expectedStatus }),
   });
 }

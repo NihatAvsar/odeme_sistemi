@@ -1,4 +1,6 @@
 import type { OrderItem } from '@prisma/client';
+import { toMinor, type MoneyValue } from './money.js';
+import { orderItemGroupKey } from '../services/payment-domain.js';
 
 export type PresentedOrderItem = {
   id: string;
@@ -19,46 +21,54 @@ function mergeKitchenStatus(current: string, next: string) {
   return priority.indexOf(next) < priority.indexOf(current) ? next : current;
 }
 
-export function groupOrderItems(items: OrderItem[]): PresentedOrderItem[] {
-  const groups = new Map<string, PresentedOrderItem>();
+// A read-only historic correction may have a signed snapshot. It must stay visible to the
+// cashier even though the payment domain will not choose it as a new positive charge.
+function displayMinor(value: MoneyValue) {
+  const amount = String(value);
+  return amount.startsWith('-') ? -toMinor(amount.slice(1)) : toMinor(amount);
+}
+
+type DisplayLine = Pick<
+  OrderItem,
+  'id' | 'menuItemId' | 'nameSnapshot' | 'quantity' | 'paidQuantity' | 'status' | 'kitchenStatus' | 'notes'
+> & { unitPriceSnapshot: MoneyValue; lineTotal: MoneyValue };
+
+export function groupOrderItems(items: readonly DisplayLine[]): PresentedOrderItem[] {
+  const groups = new Map<string, { row: PresentedOrderItem; totalMinor: number }>();
 
   for (const item of items) {
-    const key = [item.menuItemId ?? 'none', String(item.unitPriceSnapshot), item.notes ?? ''].join('|');
-    const existing = groups.get(key);
-
-    if (!existing) {
-        groups.set(key, {
-        id: key,
-        groupKey: key,
-        menuItemId: item.menuItemId,
-        nameSnapshot: item.nameSnapshot,
-        unitPriceSnapshot: Number(item.unitPriceSnapshot),
+    // A financial cancellation is history, never another payable portion. The kitchen's
+    // CANCELLED flag is intentionally independent: stopping preparation does not amend a bill.
+    const key = item.status === 'CANCELLED' ? 'cancelled:' + item.id : orderItemGroupKey(item);
+    const prior = groups.get(key);
+    const cents = displayMinor(item.lineTotal);
+    if (!prior) {
+      groups.set(key, {
+        row: {
+          id: key,
+          groupKey: key,
+          menuItemId: item.menuItemId,
+          nameSnapshot: item.nameSnapshot,
+          unitPriceSnapshot: displayMinor(item.unitPriceSnapshot) / 100,
           quantity: item.quantity,
           paidQuantity: item.paidQuantity,
           status: item.status,
           kitchenStatus: item.kitchenStatus,
-          lineTotal: Number(item.lineTotal),
+          lineTotal: cents / 100,
           notes: item.notes,
-        });
+        },
+        totalMinor: cents,
+      });
       continue;
     }
-
-    const nextQuantity = existing.quantity + item.quantity;
-      const nextPaidQuantity = existing.paidQuantity + item.paidQuantity;
-      const nextLineTotal = Number(existing.lineTotal) + Number(item.lineTotal);
-      const nextKitchenStatus = mergeKitchenStatus(existing.kitchenStatus, item.kitchenStatus);
-
-      groups.set(key, {
-        ...existing,
-      id: key,
-      groupKey: key,
-        quantity: nextQuantity,
-        paidQuantity: nextPaidQuantity,
-        lineTotal: nextLineTotal,
-        kitchenStatus: nextKitchenStatus,
-        status: nextPaidQuantity >= nextQuantity ? 'PAID' : nextPaidQuantity > 0 ? 'PARTIALLY_PAID' : 'OPEN',
-      });
+    prior.totalMinor += cents;
+    const row = prior.row;
+    row.quantity += item.quantity;
+    row.paidQuantity += item.paidQuantity;
+    row.lineTotal = prior.totalMinor / 100;
+    row.kitchenStatus = mergeKitchenStatus(row.kitchenStatus, item.kitchenStatus);
+    row.status = row.paidQuantity >= row.quantity ? 'PAID' : row.paidQuantity > 0 ? 'PARTIALLY_PAID' : 'OPEN';
   }
 
-  return Array.from(groups.values());
+  return Array.from(groups.values(), ({ row }) => row);
 }

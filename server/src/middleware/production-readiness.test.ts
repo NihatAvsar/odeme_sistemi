@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { z } from 'zod';
 import { renderMetrics, resetMetrics } from '../lib/metrics.js';
-import { sanitizeLogValue } from '../lib/logger.js';
+import { safeRequestPath, sanitizeLogValue } from '../lib/logger.js';
 import { createReadinessHandler } from '../lib/readiness.js';
 import { createErrorHandler } from './error-handler.js';
 import { createRateLimit } from './rate-limit.js';
@@ -68,7 +68,8 @@ test('error handler response does not leak stack traces in production mode', () 
 
     handler(new Error('database exploded'), { method: 'GET', path: '/boom', requestId: 'req-1' } as never, res as never, () => undefined);
 
-    assert.equal(res.statusCode, 400);
+    assert.equal(res.statusCode, 500);
+    assert.equal(JSON.stringify(res.body).includes('database exploded'), false);
     assert.equal(JSON.stringify(res.body).includes('stack'), false);
     assert.equal(JSON.stringify(res.body).includes('Error:'), false);
   } finally {
@@ -76,15 +77,9 @@ test('error handler response does not leak stack traces in production mode', () 
   }
 });
 
-test('logger sanitizer removes sensitive fields recursively', () => {
-  assert.deepEqual(sanitizeLogValue({
-    user: 'admin',
-    authorization: 'Bearer token',
-    nested: { apiSecret: 'hidden', ok: true },
-  }), {
-    user: 'admin',
-    nested: { ok: true },
-  });
+test('logger emits only safe technical fields even if secrets appear under otherwise innocent keys',()=>{
+  const clean=sanitizeLogValue({method:'POST',statusCode:201,durationMs:20,path:'/api/tables/opaque-sample',ip:'192.0.2.1',userAgent:'fixture browser',safe:'person@fixture.test',nested:{name:'Fixture Person'},code:'untrusted-reference',amount:12345,restaurantId:'tenant',requestId:'secret-sample'});
+  assert.deepEqual(clean,{path:'/api/tables',method:'POST',statusCode:201,durationMs:20,code:'REQUEST_REJECTED'});
 });
 
 test('readiness handler returns 503 when database check fails', async () => {
@@ -111,4 +106,22 @@ test('metrics renderer exposes prometheus text format', () => {
 
   assert.match(metrics, /# TYPE http_requests_total counter/);
   assert.match(metrics, /rate_limit_hits_total\{limiter="metrics-test"\} 1/);
+});
+
+test('request telemetry never contains QR links or unmatched URL components',()=>{
+  assert.equal(safeRequestPath('/api/tables/private-capability/actions'),'/api/tables');
+  assert.equal(safeRequestPath('/api/menu/private-capability'),'/api/menu');
+  assert.equal(safeRequestPath('/private/raw-input'),'[unmatched]');
+});
+test('database unavailable and malformed body errors expose only stable public categories',()=>{
+  const handler=createErrorHandler({isProduction:true});
+  for(const [error,status,code] of [
+    [Object.assign(new Error('fixture database details'),{code:'P1001'}),503,'SERVICE_UNAVAILABLE'],
+    [Object.assign(new Error('fixture expiry details'),{code:'P2028'}),503,'TRANSACTION_UNCONFIRMED'],
+    [Object.assign(new Error('fixture raw body'),{type:'entity.parse.failed'}),400,'INVALID_BODY'],
+  ] as const){
+    const r=createResponse();
+    handler(error,{method:'POST',path:'/api/staff/login',requestId:'req-safe'}as never,r as never,()=>{});
+    assert.equal(r.statusCode,status);assert.equal((r.body as {code:string}).code,code);assert.ok(!JSON.stringify(r.body).includes(error.message));
+  }
 });

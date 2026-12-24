@@ -1,0 +1,430 @@
+import { checkoutMetadata } from '../services/payment-receipt-owner.js';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { io as createSocket, type Socket } from 'socket.io-client';
+import { cookieOptions, createOpaqueToken, GUEST_COOKIE, STAFF_COOKIE, tokenHash } from './tokens.js';
+import { hashPassword } from './password.js';
+
+// Disabled by default. Never point an integration fixture at a real restaurant.
+test(
+  'synthetic staff and guest visits stay separate across HTTP, receipts and realtime',
+  { skip: process.env.AUTH_INTEGRATION !== '1', timeout: 90000 },
+  async (t) => {
+    const dbUrl = new URL(process.env.DATABASE_URL ?? '');
+    assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(dbUrl.hostname));
+    assert.match(dbUrl.pathname, /^\/odeme_(?:team_test|test_[a-z0-9_]+)$/);
+    assert.equal(process.env.NODE_ENV, 'test');
+    const [{ createApp }, { prisma }, { realtimeGateway }, { purgeExpiredSessions }] = await Promise.all([
+      import('../app.js'),
+      import('../lib/prisma.js'),
+      import('../lib/realtime.js'),
+      import('./maintenance.js'),
+    ]);
+    const server = createServer(createApp());
+    realtimeGateway.attach(server);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('No loopback address');
+    const base = 'http://127.0.0.1:' + addr.port,
+      sockets: Socket[] = [];
+    const suffix = randomUUID().slice(0, 8),
+      passwd = 'Local-' + randomUUID(),
+      passwordHash = await hashPassword(passwd);
+    const origin = process.env.CORS_ORIGIN?.split(',')[0] ?? 'http://localhost:5173';
+    const req = (
+      path: string,
+      method = 'GET',
+      body?: unknown,
+      cookie?: string,
+      marker = true,
+      customOrigin = origin,
+    ) =>
+      fetch(base + path, {
+        method,
+        headers: {
+          origin: customOrigin,
+          ...(marker ? { 'x-requested-with': 'restaurant-app' } : {}),
+          ...(cookie ? { cookie } : {}),
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    const toCookie = (r: Response) => r.headers.getSetCookie()[0]?.split(';')[0] ?? '';
+    const connect = async (kind: 'guest' | 'staff', cookie: string) => {
+      const s = createSocket(base, {
+        auth: { kind },
+        extraHeaders: { cookie, origin },
+        transports: ['websocket'],
+        reconnection: false,
+        autoConnect: false,
+      });
+      sockets.push(s);
+      const wait = new Promise<void>((ok, no) => {
+        s.once('connect', ok);
+        s.once('connect_error', no);
+      });
+      s.connect();
+      await wait;
+      return s;
+    };
+    const recv = (s: Socket, event: string) =>
+      new Promise<unknown>((ok, no) => {
+        const timer = setTimeout(() => no(new Error('Timed out: ' + event)), 4000);
+        s.once(event, (p) => {
+          clearTimeout(timer);
+          ok(p);
+        });
+      });
+    const tenant = async (label: string) => {
+      const slug = 'auth-' + label + '-' + suffix,
+        qr = createOpaqueToken();
+      const row = await prisma.restaurant.create({
+        data: {
+          name: 'Fixture ' + label,
+          slug,
+          tables: { create: { code: '12', qrToken: qr } },
+          staffAccounts: {
+            create: { username: 'manager', displayName: 'Fixture manager', role: 'OWNER', passwordHash },
+          },
+        },
+        include: { tables: true },
+      });
+      return { id: row.id, slug, qr, tableId: row.tables[0].id };
+    };
+    const a = await tenant('a'),
+      b = await tenant('b');
+    await prisma.staffAccount.createMany({
+      data: (['WAITER', 'KITCHEN', 'CASHIER'] as const).map((role) => ({
+        restaurantId: a.id,
+        username: role.toLowerCase(),
+        displayName: role,
+        role,
+        passwordHash,
+      })),
+    });
+    const login = async (slug: string, username = 'manager') => {
+      const r = await req('/api/staff/login', 'POST', { restaurantSlug: slug, username, password: passwd });
+      assert.equal(r.status, 200);
+      const result = (await r.json()) as {
+        staff: { username: string; passwordHash?: unknown };
+        token?: unknown;
+      };
+      assert.equal(result.staff.username, username);
+      assert.equal(result.staff.passwordHash, undefined);
+      assert.equal(result.token, undefined);
+      const header = r.headers.getSetCookie()[0];
+      assert.match(header, /HttpOnly/i);
+      assert.match(header, /SameSite=Strict/i);
+      return toCookie(r);
+    };
+    const visit = async (qr: string) => {
+      const r = await req('/api/tables/' + qr);
+      assert.equal(r.status, 200);
+      assert.match(r.headers.getSetCookie()[0], /HttpOnly/i);
+      const body = (await r.json()) as { session: { id: string } };
+      return { cookie: toCookie(r), visitId: body.session.id };
+    };
+    const order = async (restaurantId: string, sessionId: string) =>
+      prisma.order.create({ data: { restaurantId, sessionId, total: 10, remaining: 10, subtotal: 10 } });
+    try {
+      assert.equal(
+        (
+          await req(
+            '/api/staff/login',
+            'POST',
+            { restaurantSlug: a.slug, username: 'manager', password: passwd },
+            undefined,
+            false,
+          )
+        ).status,
+        403,
+      );
+      assert.equal((await req('/api/admin/tables')).status, 401);
+      assert.equal(
+        (
+          await req('/api/staff/login', 'POST', {
+            restaurantSlug: a.slug,
+            username: 'manager',
+            password: 'incorrect',
+          })
+        ).status,
+        401,
+      );
+      const [ownerA, ownerB, waiter, kitchen, cashier] = await Promise.all([
+        login(a.slug),
+        login(b.slug),
+        login(a.slug, 'waiter'),
+        login(a.slug, 'kitchen'),
+        login(a.slug, 'cashier'),
+      ]);
+      await t.test('roles and tenant table/menus/settings/reports are server-scoped', async () => {
+        for (const [cookie, target] of [
+          [ownerA, a],
+          [ownerB, b],
+        ] as const) {
+          const r = await req('/api/admin/tables', 'GET', undefined, cookie);
+          assert.equal(r.status, 200);
+          assert.deepEqual(
+            ((await r.json()) as Array<{ id: string }>).map((x) => x.id),
+            [target.tableId],
+          );
+        }
+        const stored = await prisma.staffSession.findUnique({
+          where: { tokenHash: tokenHash(ownerA.slice(STAFF_COOKIE.length + 1)) },
+        });
+        assert.ok(stored);
+        assert.equal((await req('/api/admin/tables/' + b.tableId, 'GET', undefined, ownerA)).status, 404);
+        assert.equal(
+          (await req('/api/admin/tables/' + b.tableId + '/status', 'PATCH', { status: 'RESERVED' }, ownerA))
+            .status,
+          404,
+        );
+        assert.equal(
+          (await req('/api/admin/tables', 'POST', { restaurantId: b.id, count: 1 }, ownerA)).status,
+          403,
+        );
+        assert.equal((await req('/api/admin/menu', 'GET', undefined, waiter)).status, 403);
+        assert.equal((await req('/api/admin/settings', 'GET', undefined, kitchen)).status, 403);
+        assert.equal((await req('/api/admin/kitchen/tickets', 'GET', undefined, kitchen)).status, 200);
+        assert.equal((await req('/api/admin/reports/summary', 'GET', undefined, cashier)).status, 200);
+        assert.equal((await req('/api/admin/reports/summary', 'GET', undefined, waiter)).status, 403);
+        assert.equal(
+          (await req('/api/admin/tables/' + a.tableId + '/cash-settle', 'POST', {}, waiter)).status,
+          403,
+        );
+        const report = (await (await req('/api/admin/settings', 'GET', undefined, ownerA)).json()) as {
+          restaurantId: string;
+        };
+        assert.equal(report.restaurantId, a.id);
+      });
+      await t.test(
+        'concurrent owner QR batches allocate unique codes and overflow rolls back the entire request',
+        async () => {
+          const result = await Promise.all(
+            [1, 2].map(() => req('/api/admin/tables', 'POST', { count: 2, startCode: 1 }, ownerA)),
+          );
+          assert.ok(result.every((r) => r.status === 201));
+          const codes = await prisma.table.findMany({
+            where: { restaurantId: a.id },
+            select: { code: true, qrToken: true },
+          });
+          assert.equal(codes.length, 5);
+          assert.equal(new Set(codes.map((x) => x.code)).size, 5);
+          assert.equal(
+            (await req('/api/admin/tables', 'POST', { count: 2, startCode: 999999 }, ownerA)).status,
+            400,
+          );
+          assert.equal(await prisma.table.count({ where: { restaurantId: a.id, code: '999999' } }), 0);
+        },
+      );
+      assert.equal((await req('/api/tables/12')).status, 404);
+      assert.equal((await req('/api/tables/' + a.qr, 'GET', undefined, undefined, false)).status, 403);
+      const [ga, ga2, gb] = await Promise.all([visit(a.qr), visit(a.qr), visit(b.qr)]);
+      assert.equal(ga.visitId, ga2.visitId);
+      assert.notEqual(ga.visitId, gb.visitId);
+      assert.ok(ga.cookie.startsWith(GUEST_COOKIE + '='));
+      const [oa, ob] = await Promise.all([order(a.id, ga.visitId), order(b.id, gb.visitId)]);
+      const grant = await prisma.tableGuestSession.findUniqueOrThrow({
+        where: { tokenHash: tokenHash(ga.cookie.slice(GUEST_COOKIE.length + 1)) },
+      });
+      const pa = await prisma.payment.create({
+        data: {
+          orderId: oa.id,
+          type: 'FULL_BILL',
+          amount: 10,
+          provider: 'fixture',
+          requestHash: 'a'.repeat(64),
+          metadata: checkoutMetadata('BOUND', grant.id),
+          idempotencyKey: randomUUID(),
+        },
+      });
+      await t.test('QR table visit protects the adisyon and non-financial actions', async () => {
+        assert.equal((await req('/api/orders/' + oa.id, 'GET', undefined, ga.cookie)).status, 200);
+        assert.equal((await req('/api/orders/' + ob.id, 'GET', undefined, ga.cookie)).status, 404);
+        assert.equal((await req('/api/orders/' + ob.id)).status, 401);
+        assert.equal(
+          (await req('/api/tables/' + b.qr + '/actions', 'POST', { type: 'CALL_WAITER' }, ga.cookie)).status,
+          404,
+        );
+        const call = await req(
+          '/api/tables/' + a.qr + '/actions',
+          'POST',
+          { type: 'REQUEST_BILL' },
+          ga.cookie,
+        );
+        assert.equal(call.status, 201);
+        const action = (await call.json()) as { id: string };
+        assert.equal(
+          (await req('/api/admin/table-actions/' + action.id, 'PATCH', { status: 'RESOLVED' }, ownerB))
+            .status,
+          404,
+        );
+        assert.equal(
+          (await req('/api/admin/table-actions/' + action.id, 'PATCH', { status: 'RESOLVED' }, waiter))
+            .status,
+          200,
+        );
+        assert.equal(await prisma.payment.count({ where: { orderId: oa.id } }), 1);
+        const row = await prisma.order.findUniqueOrThrow({ where: { id: oa.id } });
+        assert.equal(Number(row.paidTotal), 0);
+      });
+      await t.test(
+        'customer names and note bodies remain solely in their business records, not operational audit',
+        async () => {
+          const note = 'fixture-only secret under a harmless label; person@example.test',
+            name = 'Fixture Person';
+          const r = await req(
+            '/api/tables/' + a.qr + '/actions',
+            'POST',
+            { type: 'SEND_NOTE', message: note },
+            ga.cookie,
+          );
+          assert.equal(r.status, 201);
+          const line = (await r.json()) as { id: string };
+          const ev = await prisma.auditLog.findFirstOrThrow({
+            where: { entityType: 'TableAction', entityId: line.id, action: 'table_action.create' },
+          });
+          assert.equal(ev.actorId, null);
+          assert.equal(JSON.stringify(ev.payload).includes(note), false);
+          assert.equal(JSON.stringify(ev.payload).includes('127.0.0.1'), false);
+          const menu = await prisma.menuItem.create({
+            data: { restaurantId: a.id, name: 'Fixture dish', price: 10 },
+          });
+          const request = await req(
+            '/api/order-requests',
+            'POST',
+            { tableId: a.qr, requestedBy: name, note, items: [{ menuItemId: menu.id, quantity: 1 }] },
+            ga.cookie,
+          );
+          assert.equal(request.status, 201);
+          const placed = (await request.json()) as { id: string };
+          const saved = await prisma.orderRequest.findUniqueOrThrow({ where: { id: placed.id } });
+          assert.equal(saved.requestedBy, name);
+          assert.equal(saved.note, note);
+          const event = await prisma.auditLog.findFirstOrThrow({
+            where: { entityId: placed.id, action: 'order_request.create' },
+          });
+          assert.equal(event.actorId, null);
+          assert.equal(JSON.stringify(event).includes(name), false);
+          assert.equal(JSON.stringify(event).includes('example.test'), false);
+        },
+      );
+      const [staffA, staffB, guestA] = await Promise.all([
+        connect('staff', ownerA),
+        connect('staff', ownerB),
+        connect('guest', ga.cookie),
+      ]);
+      await t.test(
+        'realtime keeps tenant staff notifications distinct from public menu notices',
+        async () => {
+          const guestEvents: string[] = [],
+            staffBEvents: string[] = [];
+          guestA.on('table.action.created', () => guestEvents.push('staff-only'));
+          staffB.on('table.action.created', () => staffBEvents.push('other-tenant'));
+          const own = recv(staffA, 'table.action.created');
+          const notice = { restaurantId: a.id, tableId: a.tableId, actionId: 'fixture', type: 'CALL_WAITER' };
+          realtimeGateway.emitToRestaurant(a.id, 'table.action.created', notice);
+          assert.deepEqual(await own, notice);
+          const menu = recv(guestA, 'menu.updated');
+          realtimeGateway.emitToRestaurant(a.id, 'menu.updated', { restaurantId: a.id });
+          await menu;
+          assert.deepEqual(guestEvents, []);
+          assert.deepEqual(staffBEvents, []);
+        },
+      );
+      await t.test('receipts stay readable for the same closed visit only', async () => {
+        await prisma.tableSession.update({
+          where: { id: ga.visitId },
+          data: { status: 'CLOSED', closedAt: new Date() },
+        });
+        const own = await req('/api/payments/' + pa.id + '/status', 'GET', undefined, ga.cookie);
+        assert.equal(own.status, 200);
+        assert.equal(
+          (await req('/api/payments/' + pa.id + '/status', 'GET', undefined, gb.cookie)).status,
+          404,
+        );
+        assert.equal(
+          (await req('/api/payments/' + pa.id + '/status', 'GET', undefined, ga2.cookie)).status,
+          404,
+        );
+      });
+      await t.test('logout, expiry and staff disable revoke server-side access', async () => {
+        assert.equal((await req('/api/staff/logout', 'POST', {}, ownerA)).status, 200);
+        assert.equal((await req('/api/staff/session', 'GET', undefined, ownerA)).status, 401);
+        await prisma.staffAccount.update({
+          where: { restaurantId_username: { restaurantId: a.id, username: 'waiter' } },
+          data: { isActive: false },
+        });
+        assert.equal((await req('/api/staff/session', 'GET', undefined, waiter)).status, 401);
+        await prisma.staffSession.update({
+          where: { tokenHash: tokenHash(kitchen.slice(STAFF_COOKIE.length + 1)) },
+          data: { expiresAt: new Date(0) },
+        });
+        assert.equal((await req('/api/staff/session', 'GET', undefined, kitchen)).status, 401);
+        await prisma.tableGuestSession.update({
+          where: { tokenHash: tokenHash(ga.cookie.slice(GUEST_COOKIE.length + 1)) },
+          data: { expiresAt: new Date(0) },
+        });
+        assert.equal((await req('/api/orders/' + oa.id, 'GET', undefined, ga.cookie)).status, 401);
+        const purge = await purgeExpiredSessions();
+        assert.ok(purge.staff >= 1);
+        assert.ok(purge.guest >= 1);
+        assert.equal(cookieOptions('staff').httpOnly, true);
+        assert.equal(cookieOptions('guest').path, '/');
+      });
+      await t.test(
+        'operator CLI creates an individual account, resets credentials, disables it and rotates a QR',
+        async () => {
+          const cli = (file: string, args: string[], password?: string) =>
+            execFileSync(
+              process.execPath,
+              ['--import', 'tsx', fileURLToPath(new URL('../cli/' + file, import.meta.url)), ...args],
+              {
+                cwd: fileURLToPath(new URL('../../', import.meta.url)),
+                env: { ...process.env, STAFF_PASSWORD: password ?? '' },
+                encoding: 'utf8',
+                timeout: 15000,
+              },
+            );
+          cli('staff.ts', ['create', a.slug, 'operator', 'CASHIER', 'Fixture operator'], passwd);
+          const old = await login(a.slug, 'operator'),
+            nextPassword = 'Reset-' + randomUUID();
+          cli('staff.ts', ['reset-password', a.slug, 'operator'], nextPassword);
+          assert.equal((await req('/api/staff/session', 'GET', undefined, old)).status, 401);
+          const fresh = await req('/api/staff/login', 'POST', {
+            restaurantSlug: a.slug,
+            username: 'operator',
+            password: nextPassword,
+          });
+          assert.equal(fresh.status, 200);
+          const freshCookie = toCookie(fresh);
+          cli('staff.ts', ['disable', a.slug, 'operator']);
+          assert.equal((await req('/api/staff/session', 'GET', undefined, freshCookie)).status, 401);
+          cli('rotate-qr.ts', [b.slug, '12', '--confirm']);
+          assert.equal((await req('/api/tables/' + b.qr)).status, 404);
+          assert.equal((await req('/api/orders/' + ob.id, 'GET', undefined, gb.cookie)).status, 401);
+          const rotated = await prisma.table.findUniqueOrThrow({
+            where: { id: b.tableId },
+            select: { qrToken: true },
+          });
+          assert.notEqual(rotated.qrToken, b.qr);
+          assert.equal((await req('/api/tables/' + rotated.qrToken)).status, 200);
+        },
+      );
+    } finally {
+      for (const socket of sockets) socket.disconnect();
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+      await prisma.restaurant.deleteMany({ where: { id: { in: [a.id, b.id] } } });
+      await prisma.$disconnect();
+    }
+  },
+);

@@ -21,6 +21,7 @@ export type ApiOrder = {
   serviceFee: string | number;
   total: string | number;
   remaining: string | number;
+  paidTotal: string | number;
   items: ApiOrderItem[];
 };
 

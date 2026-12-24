@@ -1,3 +1,4 @@
+import { useStaffIdentity } from '../../features/staff/StaffContext';
 // src/routes/admin/MenuPage.tsx
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
@@ -13,10 +14,8 @@ import {
   type AdminMenuCategoryDto,
   type AdminMenuOptionGroupDto,
 } from '../../api/admin-menu';
-import { getAdminSecret } from '../../api/admin-auth';
 
 type FormState = {
-  restaurantId: string;
   categoryId: string;
   name: string;
   description: string;
@@ -49,7 +48,6 @@ type GroupForm = {
 };
 
 const emptyForm: FormState = {
-  restaurantId: '',
   categoryId: '',
   name: '',
   description: '',
@@ -258,7 +256,7 @@ export function MenuPage() {
   const [filter, setFilter] = useState('');
   const [form, setForm] = useState<FormState>(emptyForm);
   const [editingId, setEditingId] = useState<string | null>(itemId ?? null);
-  const [restaurantId, setRestaurantId] = useState('');
+  const staff=useStaffIdentity();
   const [categories, setCategories] = useState<AdminMenuCategoryDto[]>([]);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -268,12 +266,6 @@ export function MenuPage() {
   const refresh = async () => {
     const data = await getAdminMenu();
     setItems(data);
-    if (data.length > 0) {
-      const rid = data[0].restaurantId;
-      setRestaurantId(rid);
-      // Formdaki restaurantId boşsa otomatik doldur (yeni ürün modu)
-      setForm((f) => ({ ...f, restaurantId: f.restaurantId || rid }));
-    }
     const categoryData = await getAdminMenuCategories();
     setCategories(categoryData);
   };
@@ -298,7 +290,6 @@ export function MenuPage() {
   useEffect(() => {
     if (!editingItem) return;
     setForm({
-      restaurantId: editingItem.restaurantId,
       categoryId: editingItem.categoryId ?? '',
       name: editingItem.name,
       description: editingItem.description ?? '',
@@ -338,9 +329,7 @@ export function MenuPage() {
     setError(null);
     setStatus(null);
     try {
-      const effectiveRestaurantId = form.restaurantId || restaurantId || undefined;
       const payload = {
-        restaurantId: effectiveRestaurantId,
         categoryId: form.categoryId || undefined,
         name: form.name,
         description: form.description || undefined,
@@ -349,7 +338,6 @@ export function MenuPage() {
         currency: form.currency,
         isActive: form.isActive,
         isOutOfStock: form.isOutOfStock,
-        updatedBy: getAdminSecret(),
       };
 
       const groups = normalizeGroups(optionGroups);
@@ -364,7 +352,7 @@ export function MenuPage() {
       }
 
       setEditingId(null);
-      setForm({ ...emptyForm, restaurantId: effectiveRestaurantId ?? '' });
+      setForm({...emptyForm});
       setOptionGroups([]);
       await refresh();
     } finally {
@@ -435,7 +423,7 @@ export function MenuPage() {
                   <button
                     type="button"
                     onClick={async () => {
-                      await updateAdminMenuStock(item.id, !item.isOutOfStock, getAdminSecret());
+                      await updateAdminMenuStock(item.id, !item.isOutOfStock);
                       await refresh();
                     }}
                     className="rounded-xl border px-3 py-2 text-sm font-medium"
@@ -447,7 +435,6 @@ export function MenuPage() {
                     onClick={async () => {
                       await updateAdminMenuItem(item.id, {
                         isActive: !item.isActive,
-                        updatedBy: getAdminSecret(),
                       });
                       setStatus(item.isActive ? 'Ürün pasifleştirildi' : 'Ürün aktifleştirildi');
                       await refresh();
@@ -460,7 +447,7 @@ export function MenuPage() {
                     type="button"
                     onClick={async () => {
                       if (!window.confirm(`${item.name} ürünü menüden silinsin mi?`)) return;
-                      await deleteAdminMenuItem(item.id, getAdminSecret());
+                      await deleteAdminMenuItem(item.id);
                       if (editingId === item.id) resetEditor();
                       setStatus('Ürün silindi');
                       await refresh();
@@ -479,7 +466,7 @@ export function MenuPage() {
           <h2 className="text-lg font-semibold">{editingItem ? 'Ürün Düzenle' : 'Yeni Ürün Ekle'}</h2>
 
           <div className="mt-4 space-y-3">
-            <input value={form.restaurantId || restaurantId} onChange={(e) => setForm((f) => ({ ...f, restaurantId: e.target.value }))} className="w-full rounded-xl border px-3 py-2" placeholder="Restaurant ID (otomatik)" />
+            <p className="rounded-xl bg-slate-50 px-3 py-2 text-sm text-slate-600">Restoran: {staff.restaurant.name}</p>
             <select value={form.categoryId} onChange={(e) => setForm((f) => ({ ...f, categoryId: e.target.value }))} className="w-full rounded-xl border px-3 py-2">
               <option value="">Kategori seç (opsiyonel)</option>
               {categories.map((category) => (

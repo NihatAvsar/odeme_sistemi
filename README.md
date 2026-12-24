@@ -1,376 +1,140 @@
-# Restaurant QR Payment
+# Masada Ödeme · Restaurant QR Payment
 
-Restoranlarda QR kod ile masa menüsü, sipariş isteği, canlı adisyon takibi, kalem bazlı hesap bölüşme ve ödeme yönetimi sağlayan React + Express + Prisma tabanlı uygulama.
+Bir restoran masasının siparişten kasa kapanışına kadar izini sürün. Müşteri QR ile menüyü açar, ürün seçer ve hesabını böler. Servis, mutfak ve kasa aynı adisyon üzerinde kendi yetkileriyle çalışır.
 
-Proje iki parçadan oluşur:
+**Ödeme sınırı:** Bu sürüm karttan gerçek para çekmez. Çevrim içi akışlar yerel simülatör veya isteğe bağlı iyzico **sandbox** kullanır. Nakit ve fiziksel POS düğmeleri banka işlemi başlatmaz; kasiyerin **gerçekten teslim aldığı** tutarı kaydeder. Bu uygulama mali fiş/ÖKC, e-Fatura ya da banka mutabakatı değildir.
 
-- Frontend: React, Vite, TypeScript, Tailwind CSS
-- Backend: Express, Prisma, Socket.IO, MySQL
+## Uygulamadan görüntüler
 
-## Temel Özellikler
+Aşağıdakiler tasarım maketi değildir: sentetik restoran verileriyle çalışan React arayüzü, Express API ve yerel veritabanı gerçek tarayıcıda kullanılarak alınmıştır. Her görseli tam boy açabilirsiniz.
 
-- QR kod ile masa ekranına giriş
-- Müşteri menüsünden sipariş isteği oluşturma
-- Admin panelinden sipariş onaylama veya reddetme
-- Canlı masa/adisyon güncellemeleri
-- Kalem bazlı hesap bölüşme
-- Bahşiş ekleme
-- Mock ödeme ve iyzico ödeme altyapısı
-- Ödeme tamamlanınca masayı otomatik `Temizleniyor` durumuna alma
-- 3 dakika sonra masayı otomatik boşa çıkarma
-- Admin dashboard, masa yönetimi, mutfak ekranı, raporlar ve masa istekleri
-- Menü ürünü ekleme/düzenleme, stok kapatma ve resim URL desteği
-- Garson çağırma, hesap isteme ve not gönderme aksiyonları
-- Dashboard üzerinde bekleyen sipariş ve masa isteği bildirim rozetleri
+[![Restoran özeti: kasiyerin aktif masaları ve servis isteklerini öncelikli gördüğü ekran](docs/screenshots/operations-dashboard.png)](docs/screenshots/operations-dashboard.png)
 
-## Proje Yapısı
+| Telefondan menü | Onay öncesi tutar ve gönüllü bahşiş |
+| --- | --- |
+| <a href="docs/screenshots/mobile-menu.png"><img src="docs/screenshots/mobile-menu.png" width="275" alt="Masa 12'de telefon ekranındaki ürünler ve sepet"></a> | <a href="docs/screenshots/mobile-checkout.png"><img src="docs/screenshots/mobile-checkout.png" width="275" alt="Yüz liralık pay, on lira isteğe bağlı bahşiş ve ödenecek toplam"></a> |
 
-```text
-.
-├── src/
-│   ├── api/                  # Frontend HTTP client fonksiyonları
-│   ├── components/           # Ortak UI bileşenleri
-│   ├── features/             # Domain odaklı frontend bileşenleri
-│   ├── functions/            # Saf yardımcı fonksiyonlar
-│   ├── lib/                  # Socket ve query/client yardımcıları
-│   ├── routes/               # Müşteri, ödeme ve admin sayfaları
-│   └── store/                # Global state yardımcıları
-├── server/
-│   ├── src/
-│   │   ├── controllers/      # Express route controller'ları
-│   │   ├── lib/              # Prisma, realtime, audit, metrics yardımcıları
-│   │   ├── middleware/       # Auth, validation, rate limit, security middleware
-│   │   ├── providers/        # Ödeme provider implementasyonları
-│   │   ├── schemas/          # API validation schema'ları
-│   │   ├── services/         # Payment, audit, masa release servisleri
-│   │   └── types/            # Backend tipleri
-│   └── package.json
-├── prisma/
-│   └── schema.prisma         # MySQL veri modeli
-├── package.json              # Frontend/root scriptleri
-└── README.md
+[![Mutfak: hazırlık ve servis kuyruğundaki gerçek biletler](docs/screenshots/kitchen-board.png)](docs/screenshots/kitchen-board.png)
+
+[![Kasa gün sonu: deneme kayıtlarını ayıran POS tutarı ve kaydedilmiş sayım](docs/screenshots/cashier-day-close.png)](docs/screenshots/cashier-day-close.png)
+
+<details>
+<summary>Ürün seçeneklerini, kısmi kasa tahsilatını ve personel ekranını aç</summary>
+
+| Müşterinin porsiyon ve ek malzeme seçimi | Kasiyerin adisyon payı ve bahşiş kaydı |
+| --- | --- |
+| <a href="docs/screenshots/mobile-options.png"><img src="docs/screenshots/mobile-options.png" width="275" alt="Büyük porsiyon ve fındık seçildiğinde ürünün güncellenen fiyatı"></a> | <a href="docs/screenshots/mobile-register.png"><img src="docs/screenshots/mobile-register.png" width="275" alt="130 TL adisyona 35,50 TL nakit ve 4,50 TL bahşiş girilince kalan 94,50 TL"></a> |
+
+[![İşletme sahibinin yalnız kendi restoranına ait sentetik ekibi gördüğü personel ekranı](docs/screenshots/staff-roster.png)](docs/screenshots/staff-roster.png)
+
+</details>
+
+## Masada neler yapılabilir?
+
+- **Müşteri:** masanın tahmin edilemeyen QR bağlantısından menüyü ve canlı hesabı görür; seçenekli sipariş, garson çağrısı, hesap isteği veya not gönderir.
+- **Hesabı bölüşme:** kalan tutarın tamamı, seçili ürünler, eşit pay veya özel tutar. Sunucu kuruş bazında yeni teklif hesaplar; fiyat değiştiyse otomatik tahsilat yerine yeniden onay ister. Bahşiş tamamen isteğe bağlıdır.
+- **Servis ve mutfak:** müşteri siparişi onaylanır/reddedilir; mutfak gerçek biletleri sıradan hazırlığa ve servise taşır. Onaylanan yeni sipariş, kısmi ödemeyle kapanmış tutarı yeniden açmaz.
+- **Kasa:** adisyonun tamamını veya bir kısmını nakit/fiziksel POS olarak, varsa isteğe bağlı bahşişten ayrı kaydeder, sonuç durumu belirsiz çevrim içi işlemleri inceler. Güvenilir bir kanıt olmadan ödeme başarılıya çevrilmez.
+- **Gün sonu:** sayımları Türkiye iş gününe göre nakit/POS/çevrim içi ayırır; fark varsa o kanaldaki kayıtların adisyon payı ve bahşişi izlenebilir. Geçmiş sayımın CSV’si, sonradan yeni ödeme gelse bile o sayım anını korur. Yedi günlük görünümde hiç girilmemiş sayı ile gerçek sıfır ayrıdır.
+- **İşletme sahibi:** restoranın menüsünü, stok ve kampanyaları yönetir; ekibi için görev seçer ve kayıp bir terminalde personelin oturumunu kapatabilir. Kasiyer ve mutfak rolleri işletme sahibi yetkilerini almaz. Raporlar deneme ve doğrulanmamış kayıtları gerçek tahsilata eklemez.
+
+### İki ödemeli örnek
+
+Yerel demodaki 12 numaralı masanın hesabı **285 TL**'dir. Bir kişi **100 TL** ödeyip ayrıca **10 TL** gönüllü bahşiş bırakırsa adisyon **185 TL** kalır. Sonra masaya **20 TL** Ayran eklenirse yeni bakiye **205 TL**'dir, 305 TL değil. Bu kalan tutar POS slipi olarak kaydedildiğinde gün sonu ekranı **205 TL POS** ve **110 TL deneme kaydını** ayrı gösterir; deneme tutarını banka geliri saymaz. Bu akış otomatik tarayıcı testinde de uygulanır.
+
+## Proje yapısı
+
+| Dizin | İçerik |
+| --- | --- |
+| `src/` | React, Vite, TypeScript, Tailwind CSS; müşteri, mutfak ve personel deneyimi |
+| `server/src/` | Express API, rol/ziyaret doğrulaması, Socket.IO, ödeme ve raporlama servisleri |
+| `prisma/` | MySQL şeması ve sıralı, sürüm kontrollü geçişler |
+| `server/test/`, `tests/`, `scripts/` | Gerçek veritabanı, HTTP, tarayıcı ve kurulum kontrolleri |
+| `docs/` | Kurulum sonrası işletme notları, test kapsamı, ekran görüntüleri |
+
+## Yerelde çalıştırma
+
+Önerilen doğrulama ortamı: Node.js 24, npm ve boş bir **MySQL 8.4 veya MariaDB 11.8** veritabanı. Projeyi klonlayıp aşağıdaki komutları repo kökünde çalıştırın. İşleyen bir restoran veritabanına geçiyorsanız **önce** [sürüm yükseltme ve geçmiş veriler](docs/database-upgrade.md) belgesini okuyun; mevcut veritabanında `db push`, reset veya demo seed kullanmayın.
+
+### 1. Bağımlılıklar ve ayarlar
+
+```sh
+npm ci
+npm --prefix server ci
 ```
 
-## Gereksinimler
+PowerShell'de `Copy-Item .env.example .env` ve `Copy-Item server/.env.example server/.env` çalıştırın. Linux/macOS'ta aynı yollarla `cp` kullanabilirsiniz. Kopyalar oluşturulmadıysa önce örnek dosyaları inceleyin; mevcut bir ortam dosyasının üzerine yazmayın.
 
-- Node.js
-- npm
-- MySQL veya MariaDB
-- Prisma CLI paketleri proje bağımlılıkları ile gelir
+- `server/.env`: oluşturduğunuz **boş yerel** veritabanının adı ve kullanıcı bilgileri ile `DATABASE_URL`'i değiştirin. Bu dosya Git'e girmez. Örnekteki düz localhost DSN, yerel MariaDB içindir; yeni bir MySQL 8.4 hesabında doğrulanmış TLS ve güvenilen CA kullanın: [bağlantı seçenekleri](docs/database-upgrade.md). MySQL kullanıcısı yalnız kendi demo veritabanında gerekli yetkilere sahip olmalıdır.
+- Kök `.env`: yalnızca herkese açık `VITE_API_BASE_URL` ve `VITE_SOCKET_URL`. Buraya parola, sağlayıcı anahtarı veya veritabanı adresi koymayın.
+- İlk deneme için `PAYMENT_PROVIDER=mock-stripe` kalabilir. Gerçek kart, kimlik veya sağlayıcı anahtarı gerekmez.
 
-## Kurulum
+### 2. Şema, demo ve kişisel hesap
 
-Bağımlılıkları yükle:
-
-```bash
-npm install
-npm --prefix server install
-```
-
-Frontend environment dosyasını oluştur:
-
-```bash
-copy .env.example .env
-```
-
-Backend environment dosyasını oluştur:
-
-```bash
-copy server\.env.example server\.env
-```
-
-`server/.env` içindeki `DATABASE_URL` değerini kendi MySQL bağlantına göre düzenle.
-
-Örnek:
-
-```env
-DATABASE_URL="mysql://user:password@127.0.0.1:3306/restaurant"
-PORT=3000
-CORS_ORIGIN="http://localhost:5173,http://localhost:5174"
-ADMIN_SECRET="0711"
-PAYMENT_PROVIDER="iyzico"
-IYZICO_API_KEY="your-iyzico-api-key"
-IYZICO_SECRET_KEY="your-iyzico-secret-key"
-IYZICO_BASE_URL="https://sandbox-api.iyzipay.com"
-IYZICO_CALLBACK_URL="http://localhost:3000/api/webhooks/iyzico/callback"
-```
-
-Frontend `.env` örneği:
-
-```env
-VITE_API_BASE_URL="http://localhost:3000"
-VITE_SOCKET_URL="http://localhost:3000"
-```
-
-## Veritabanı
-
-Prisma client üretimi:
-
-```bash
+```sh
+npm run db:preflight
+npm run db:migrate
 npm --prefix server run prisma:generate
-```
-
-Demo veri ekleme:
-
-```bash
 npm --prefix server run seed:demo
 ```
 
-Not: Projede migration komutu script olarak tanımlı değilse Prisma komutlarını `prisma.config.ts` ayarını dikkate alarak çalıştırman gerekir.
+Demo 12 masa, örnek menü ve açık bir adisyon oluşturur. Yalnız yerelde kullanılır; tekrar çalıştırılması mevcut kayıtları silmez. Hazır bir admin parolası **yoktur**. Örneğin Windows PowerShell'de bir demo işletme sahibi oluşturmak için:
 
-## Çalıştırma
+```powershell
+$credential = Get-Credential -UserName "demo-yonetici" -Message "Yerel demo için benzersiz bir parola seçin (en az 12 karakter)"
+try {
+    $env:STAFF_PASSWORD = $credential.GetNetworkCredential().Password
+    npm --prefix server run staff -- create demo-restaurant demo-yonetici OWNER "Demo işletme sahibi"
+} finally {
+    Remove-Item Env:STAFF_PASSWORD -ErrorAction SilentlyContinue
+    Remove-Variable credential -ErrorAction SilentlyContinue
+}
+```
 
-Backend dev server:
+Linux/macOS komutları, parola sıfırlama, diğer roller ve eski QR yenileme için [personel ve masa erişimine](docs/staff-and-table-access.md) bakın.
 
-```bash
+### 3. Başlatma
+
+Kurulumu tamamladıktan sonra tek terminalden **`npm run demo`** çalıştırabilirsiniz. Yerel arayüz ve API başlar; yazdığı **127.0.0.1** bağlantısını açın. Var olan veriyi silmez, migrasyon/seed çalıştırmaz ve gerçek ödeme sağlayıcısına bağlanmaz. Aktif demo personeli yoksa veya bir port kullanımdaysa durur. Sadece kurulum kontrolü: `npm run demo -- --check`. Bu komut yalnız `restaurant_demo`, `odeme_demo` veya `odeme_team_demo` adlı yerel, tek restoranlı sentetik veritabanını kabul eder.
+
+Kod üzerinde çalışırken izlemeli geliştirme için alternatif olarak iki ayrı terminal kullanın:
+
+```sh
 npm --prefix server run dev
 ```
 
-Frontend dev server:
-
-```bash
+```sh
 npm run dev
 ```
 
-Varsayılan adresler:
+[Personel panelini açın](http://localhost:5173/admin/dashboard). Restoran kodu `demo-restaurant`, kullanıcı ve parola az önce oluşturduğunuz hesaptır. **Masalar → Masa 12** içinden müşteri ekranını açın veya QR'ı tarayın. Telefona `localhost` adresi basılmış QR okutmak bilgisayarı değil telefonu işaret eder; ayrı cihaz için aynı-site, erişilebilir bir dağıtım gerekir. Personel ve misafiri aynı bilgisayarda test etmek için iki ayrı tarayıcı profili kullanabilirsiniz. `/table/12` gibi tahmin edilebilir bağlantılar erişim sağlamaz.
 
-- Frontend: `http://localhost:5173`
-- Backend: `http://localhost:3000`
+## İşleyiş ve sınırlar
 
-Vite bazen `5173` doluysa `5174` portuna geçebilir. Bu yüzden backend `CORS_ORIGIN` değerinde iki origin de tanımlanabilir.
+- Masa notları, garson çağrıları ve istenen hesaplar gerçek zamanlı güncellenir. Açık/görüldü istekler hizmet tamamlanana kadar görünebilir.
+- **Masa durumları:** boş (`AVAILABLE`), kullanımda (`OCCUPIED`), temizleniyor (`CLEANING`), rezerve veya kapalı. “Bekleyen sipariş” ayrıca sunulan bir operasyon etiketidir. Uygun kapanıştan sonra temizlik için üç dakikalık süre tanınır.
+- **Menü görselleri:** menü düzenleme ekranı bir görsel URL'sini kaydeder; kendisi dosya yüklemez. URL yoksa metin kartı çalışır. Başkasının içerik ya da görselini izinsiz kullanmayın.
+- Personel: işletme sahibi, kasiyer, servis, mutfak. Güvenlik sadece sayfadaki bağlantıları gizlemekten ibaret değildir; HTTP ve Socket.IO erişimi restoran, görev ve ziyaret üzerinden sunucuda doğrulanır.
+- Yeni siparişlerde zorunlu servis/kuver eklenmez. Geçmiş ücretler silinmez; eski açık hesaplarda önce mutabakat gerekir. [Ticaret Bakanlığı açıklaması](https://tuketici.ticaret.gov.tr/haberler/ticaret-bakanligi-tarafindan-fiyat-etiketi-yonetmeliginde-degisiklik-yapildi).
+- **İade, iptal ve mali fiş:** doğrulanmış sağlayıcı iadesi veya yeni nesil ÖKC mali fişi oluşturulmaz. Mutfak biletini iptal etmek bir ödemeyi iade etmez.
+- **Tek sunucu temeli:** dağıtık Socket.IO ve ortak istek sınırlayıcı, gerçek üye işyeri kabulü, mali cihaz entegrasyonu, işletmenin süreç/onayları ayrı çalışmadır.
 
-## Kullanım Akışları
+## Doğrulama ve işletme belgeleri
 
-### Müşteri Akışı
+| Başlık | Belge |
+| --- | --- |
+| Bölüşme, kuruş, aynı isteğin tekrarı ve kesinleşmemiş ödeme | [Ödeme kuralları](docs/SETTLEMENT.md) |
+| Sağlayıcı formu, geri dönüş, risk/para birimi doğrulaması ve manuel inceleme | [iyzico sandbox](docs/IYZICO_CHECKOUT.md) |
+| Personel hesapları, ziyaret kapsamı, güvenilir proxy | [Erişim modeli](docs/staff-and-table-access.md) |
+| Mevcut şemadan geçiş ve veritabanı TLS'i | [Veritabanı yükseltme](docs/database-upgrade.md) |
+| Birim, veritabanı ve tarayıcı testlerini yeniden çalıştırma | [Test rehberi](docs/TESTING.md) |
+| Yedek, geri yükleme ve kişisel veri envanteri | [Yedekleme ve gizlilik](docs/backup-privacy-runbook.md) |
+| Canlı tahsilattan önce açık kalan kontroller | [İşletmeye geçiş kontrolü](docs/GO_LIVE.md) |
 
-1. Müşteri QR kod ile `/table/:tableCodeOrQrToken` ekranına gelir.
-2. Menüye geçer ve ürünleri seçer.
-3. Sipariş isteğini restorana gönderir.
-4. Admin isteği onaylayınca adisyon oluşur veya mevcut adisyona eklenir.
-5. Müşteri adisyonda kalem seçerek ödeme ekranına geçer.
-6. Ödeme tamamlanınca adisyon güncellenir.
-7. Tüm hesap kapandığında masa `Temizleniyor` durumuna geçer.
-8. Süre dolunca masa otomatik `Müşteri yok` durumuna döner.
-
-### Admin Akışı
-
-Admin sayfalarına müşteri ekranından geçerken şifre istenir.
-
-Varsayılan local admin şifresi:
-
-```text
-0711
-```
-
-Admin içinde sayfalar arasında gezerken tekrar şifre sorulmaz. Müşteri ekranına dönülürse admin oturumu kilitlenir ve admin tarafına tekrar geçerken şifre yeniden istenir.
-
-Admin panelinde yapılabilenler:
-
-- Masa durumlarını görmek
-- Bekleyen siparişleri onaylamak/reddetmek
-- Masa isteklerini görmek ve çözmek
-- Hesap isteğini kasada kapatmak
-- Mutfak biletlerini yönetmek
-- Menü ürünü eklemek/düzenlemek
-- Ürüne resim URL eklemek
-- Stok durumunu değiştirmek
-- Raporları görüntülemek
-- QR kodları görüntülemek, kopyalamak, indirmek veya yazdırmak
-
-## Menü Resim URL Desteği
-
-Admin menü ekranında ürün eklerken veya düzenlerken `Resim URL` alanı kullanılabilir.
-
-Davranış:
-
-- URL girilirse admin formunda önizleme gösterilir.
-- Ürün listesinde küçük görsel önizlemesi çıkar.
-- Müşteri menüsünde ürün kartının üstünde görsel görünür.
-- URL boşsa eski kart görünümü korunur.
-
-Bu özellik dosya yükleme yapmaz. Sadece dışarıdaki veya public erişilebilir bir görsel URL'sini kaydeder.
-
-## Ödeme Akışı
-
-Ödeme başlatma endpoint'i:
-
-```text
-POST /api/payments/initiate
-```
-
-Ödeme doğrulama endpoint'i:
-
-```text
-POST /api/payments/confirm
-```
-
-iyzico callback endpoint'i:
-
-```text
-POST /api/webhooks/iyzico/callback
-```
-
-Ödeme provider seçimi frontend'den yapılmaz. Backend `server/.env` içindeki `PAYMENT_PROVIDER` değerini kullanır. Bu davranış, müşterinin mock provider seçerek gerçek ödemeyi bypass etmesini engellemek için özellikle bu şekilde tasarlanmıştır.
-
-Desteklenen provider adları:
-
-- `iyzico`
-- `mock-stripe`
-- `mock-iyzico`
-
-Production ortamında mock provider kullanılmamalıdır. Backend production modunda güvenli fallback olarak `iyzico` kullanacak şekilde ayarlanmıştır.
-
-### Lokal iyzico Test Notu
-
-iyzico callback'in çalışması için iyzico sunucularının backend callback URL'ine erişebilmesi gerekir. Lokal `localhost` adresi dışarıdan erişilemez. Gerçek sandbox callback testi için public bir URL gerekir.
-
-Örnek çözümler:
-
-- ngrok
-- Cloudflare Tunnel
-- Public staging ortamı
-
-`IYZICO_CALLBACK_URL` bu public adrese göre güncellenmelidir.
-
-## Masa Durumları
-
-Kullanılan temel masa durumları:
-
-- `AVAILABLE`: Müşteri yok
-- `OCCUPIED`: Müşteri var
-- `PENDING_APPROVAL`: Bekleyen sipariş isteği var
-- `CLEANING`: Ödeme tamamlandı, masa temizleniyor
-- `RESERVED`: Rezerve
-- `DISABLED`: Kapalı
-
-Masa temizlenme akışı:
-
-1. Siparişte açık bakiye kalmaz veya kalem bazlı ödemede tüm kalemler ödenir.
-2. Sipariş `PAID` olur.
-3. Masa `CLEANING` olur.
-4. `releaseAt` zamanı atanır.
-5. Süre dolunca masa `AVAILABLE` olur.
-
-## Bildirimler ve Realtime
-
-Socket.IO ile canlı güncellenen alanlar:
-
-- Sipariş güncellemeleri
-- Ödeme güncellemeleri
-- Masa durumu güncellemeleri
-- Menü güncellemeleri
-- Mutfak ticket güncellemeleri
-- Masa aksiyonları
-
-Dashboard bildirim davranışı:
-
-- `Bekleyen Siparişler` rozetinde bekleyen sipariş sayısı gösterilir.
-- `Masa İstekleri` rozetinde açık veya görüldü durumundaki masa istekleri gösterilir.
-- Bir masa isteği `Görüldü` yapılsa bile rozet kalır.
-- Rozet yalnızca istek `Çözüldü` veya `İptal` olduğunda düşer.
-
-## Güvenlik Notları
-
-- Admin secret frontend environment'a gömülmez.
-- Admin istekleri `x-admin-secret` header'ı ile doğrulanır.
-- Admin socket odalarına katılımda admin secret doğrulanır.
-- Public ödeme isteği provider seçemez.
-- Webhook endpoint'lerinde rate limit vardır.
-- iyzico redirect URL'i sadece `https://*.iyzipay.com` domainleri için kabul edilir.
-- Log ve audit payload'larında secret, token, password, card gibi hassas alanlar temizlenir.
-- `.env` dosyaları git'e alınmamalıdır.
-
-## Komutlar
-
-Root komutları:
-
-```bash
-npm run dev      # Frontend dev server
-npm run build    # Frontend TypeScript build + Vite build
-npm test         # Server testlerini çalıştırır
-```
-
-Server komutları:
-
-```bash
-npm --prefix server run dev              # Backend dev server
-npm --prefix server run build            # Backend TypeScript build
-npm --prefix server test                 # Backend testleri
-npm --prefix server run prisma:generate  # Prisma client generate
-npm --prefix server run seed:demo        # Demo veri seed
-```
-
-## Test ve Doğrulama
-
-Backend testleri:
-
-```bash
+```sh
 npm test
-```
-
-Backend typecheck/build:
-
-```bash
 npm --prefix server run build
-```
-
-Tam build:
-
-```bash
 npm run build
 ```
 
-## Sık Karşılaşılan Sorunlar
-
-### `EADDRINUSE: address already in use :::3000`
-
-Backend portu zaten kullanımda demektir. Portu kullanan process'i bul:
-
-```powershell
-netstat -ano | findstr :3000
-```
-
-Gerekirse process'i kapat:
-
-```powershell
-Stop-Process -Id <PID>
-```
-
-### `Failed to fetch`
-
-Olası nedenler:
-
-- Backend çalışmıyor.
-- Frontend farklı portta açıldı ve CORS izinli değil.
-- `VITE_API_BASE_URL` yanlış.
-
-Kontrol et:
-
-```powershell
-Invoke-WebRequest -Uri "http://localhost:3000/health" -UseBasicParsing
-```
-
-### Admin sayfasında veri görünmüyor
-
-Olası nedenler:
-
-- Admin şifresi yanlış girildi.
-- Backend yeniden başlatılmadı.
-- `ADMIN_SECRET` değeri backend `.env` içinde farklı.
-
-Varsayılan local değer:
-
-```text
-0711
-```
-
-### iyzico callback dönmüyor
-
-`localhost` dışarıdan erişilemediği için iyzico callback gönderemez. Public URL kullan ve `IYZICO_CALLBACK_URL` değerini güncelle.
-
-## Notlar
-
-- Bu proje restoran operasyon akışını uçtan uca göstermek için geliştirilmiştir.
-- Gerçek production kullanımında admin auth için kalıcı kullanıcı/session modeli önerilir.
-- Gerçek ödeme ortamına çıkmadan önce iyzico sandbox akışı public callback URL ile test edilmelidir.
-- Secret değerleri repository'ye eklenmemelidir.
+Temel durum için `GET /health`, veritabanı hazırlığı için `GET /ready`. Ekran bağlanmıyorsa API/ön yüz portlarını ve `CORS_ORIGIN` ile tam eşleşmeyi kontrol edin; localhost ve 127.0.0.1 çerezler açısından aynı değildir. Yetkili personel girişine rağmen hedef sayfa görünmüyorsa ilgili restoran ve rolü kontrol edin. iyzico'nun gerçek sandbox geri dönüşü bilgisayarınızın localhost'una erişemez; yalnız doğrulanmış HTTPS test ortamında kurulmalıdır.

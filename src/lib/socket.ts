@@ -1,23 +1,21 @@
 import { io, type Socket } from 'socket.io-client';
-import { getAdminSecret } from '../api/admin-auth';
-
-const SOCKET_URL = import.meta.env.VITE_SOCKET_URL ?? 'http://localhost:3000';
-
-let socket: Socket | null = null;
-
-export function getSocket() {
-  if (!socket) {
-    socket = io(SOCKET_URL, {
-      autoConnect: false,
-      transports: ['websocket'],
-    });
-  }
-
-  return socket;
-}
-
-export function getAdminSocket() {
-  const adminSocket = getSocket();
-  adminSocket.auth = { ...(adminSocket.auth as Record<string, unknown>), adminSecret: getAdminSecret() };
-  return adminSocket;
+const base =
+  import.meta.env.VITE_SOCKET_URL ??
+  (import.meta.env.PROD ? window.location.origin : 'http://localhost:3000');
+let staff: Socket | null = null,
+  guest: Socket | null = null;
+const create = (kind: 'staff' | 'guest') =>
+  io(base, {
+    forceNew: true,
+    autoConnect: false,
+    withCredentials: true,
+    transports: ['websocket'],
+    auth: { kind },
+  });
+// Separate managers prevent staff credentials/rooms being reused when viewing a customer table.
+export const getAdminSocket = () => (staff ??= create('staff'));
+export const getSocket = () => (guest ??= create('guest'));
+export function disconnectStaffSocket() {
+  staff?.disconnect();
+  staff = null;
 }

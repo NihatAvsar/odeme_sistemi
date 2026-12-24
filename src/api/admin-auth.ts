@@ -1,56 +1,38 @@
-const LEGACY_ADMIN_SECRET_KEY = 'admin_secret';
-const ADMIN_SECRET_KEY = 'admin_secret_v2';
-const ADMIN_SESSION_KEY = 'admin_unlocked';
-const ADMIN_PROMPT_KEY = 'admin_prompt_seen';
-let adminPromptShown = false;
-
-function removeLegacyAdminSecret() {
-  localStorage.removeItem(LEGACY_ADMIN_SECRET_KEY);
-}
-
-export function getAdminSecret() {
-  removeLegacyAdminSecret();
-  return localStorage.getItem(ADMIN_SECRET_KEY) ?? '';
-}
-
-export function setAdminSecret(secret: string) {
-  localStorage.setItem(ADMIN_SECRET_KEY, secret);
-  sessionStorage.setItem(ADMIN_SESSION_KEY, 'true');
-}
-
-export function clearAdminSecret() {
-  removeLegacyAdminSecret();
-  localStorage.removeItem(ADMIN_SECRET_KEY);
-  sessionStorage.removeItem(ADMIN_SESSION_KEY);
-}
-
-export function clearAdminSession() {
-  adminPromptShown = false;
-  sessionStorage.removeItem(ADMIN_SESSION_KEY);
-  sessionStorage.removeItem(ADMIN_PROMPT_KEY);
-}
-
-export function hasAdminSession() {
-  return Boolean(getAdminSecret()) && sessionStorage.getItem(ADMIN_SESSION_KEY) === 'true';
-}
-
-export function requireAdminSecret() {
-  removeLegacyAdminSecret();
-  const existing = getAdminSecret();
-  if (existing && sessionStorage.getItem(ADMIN_SESSION_KEY) === 'true') {
-    return existing;
+import { fetchJSON } from './client';
+export type StaffRole = 'OWNER' | 'CASHIER' | 'WAITER' | 'KITCHEN';
+export type StaffIdentity = {
+  id: string;
+  username: string;
+  displayName: string;
+  role: StaffRole;
+  restaurantId: string;
+  restaurant: { name: string; slug: string };
+};
+export function removeLegacyCredentials() {
+  // Upgrade only. Never read or send old passwords or treat a client flag as authenticated.
+  try {
+    localStorage.removeItem('admin_secret');
+    localStorage.removeItem('admin_secret_v2');
+    sessionStorage.removeItem('admin_unlocked');
+    sessionStorage.removeItem('admin_prompt_seen');
+  } catch {
+    /* Storage-disabled browsers still use the HttpOnly session cookie. */
   }
-
-  if (adminPromptShown || sessionStorage.getItem(ADMIN_PROMPT_KEY) === 'true') return '';
-  adminPromptShown = true;
-  sessionStorage.setItem(ADMIN_PROMPT_KEY, 'true');
-
-  const next = window.prompt('Admin şifresini girin');
-  if (!next?.trim()) {
-    sessionStorage.removeItem(ADMIN_SESSION_KEY);
-    return '';
-  }
-
-  setAdminSecret(next.trim());
-  return next.trim();
 }
+export async function loginStaff(restaurantSlug: string, username: string, password: string) {
+  const { staff } = await fetchJSON<{ staff: StaffIdentity }>('/api/staff/login', {
+    method: 'POST',
+    body: JSON.stringify({ restaurantSlug, username, password }),
+  });
+  return staff;
+}
+export async function currentStaff() {
+  try {
+    return (await fetchJSON<{ staff: StaffIdentity }>('/api/staff/session')).staff;
+  } catch (e) {
+    if (e instanceof Error && 'status' in e && e.status === 401) return null;
+    throw e;
+  }
+}
+export const logoutStaff = () =>
+  fetchJSON<{ ok: boolean }>('/api/staff/logout', { method: 'POST', body: '{}' });

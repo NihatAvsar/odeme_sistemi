@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { MAX_MINOR } from '../lib/money.js';
 
 const id = z.string().trim().min(1).max(128);
 const emptyStringToUndefined = (value: unknown) => (typeof value === 'string' && value.trim() === '' ? undefined : value);
@@ -9,6 +10,8 @@ const optionalTrimmedString = (max: number, min = 0) => z.preprocess(
 const optionalActor = optionalTrimmedString(120, 1);
 const positiveMoney = z.coerce.number().positive().max(1_000_000);
 const nonNegativeMoney = z.coerce.number().min(0).max(1_000_000);
+// Reviewed amounts are comparison-only integer kuruş, not a source of menu prices.
+const reviewedMinor = z.number().int().nonnegative().max(MAX_MINOR);
 
 export const params = {
   paymentId: z.object({ paymentId: id }).strict(),
@@ -20,24 +23,12 @@ export const params = {
   promotionId: z.object({ promotionId: id }).strict(),
 };
 
-export const paymentInitiateBody = z.object({
-  orderId: id,
-  type: z.enum(['FULL_BILL', 'ITEM_SPLIT', 'AMOUNT_SPLIT', 'TIP_ONLY']),
-  amount: positiveMoney,
-  tipAmount: nonNegativeMoney.optional(),
-  idempotencyKey: z.string().trim().min(8).max(180),
-  payerName: z.string().trim().min(1).max(120).optional(),
-  payerCount: z.coerce.number().int().positive().max(100).optional(),
-  metadata: z.record(z.string(), z.unknown()).optional(),
-}).strict();
-
-export const paymentConfirmBody = z.object({
-  paymentId: id,
-  providerRef: z.string().trim().min(1).max(180).optional(),
-}).strict();
+export { paymentInitiateBody, paymentConfirmBody } from './payment.js';
 
 export const orderRequestCreateBody = z.object({
   tableId: id,
+  requestKey: z.uuid().optional(),
+  recoverable: z.literal(true).optional(),
   requestedBy: optionalActor,
   note: optionalTrimmedString(500),
   couponCode: optionalTrimmedString(64, 1),
@@ -45,8 +36,13 @@ export const orderRequestCreateBody = z.object({
     menuItemId: id,
     quantity: z.coerce.number().int().positive().max(99),
     optionIds: z.array(id).max(30).optional(),
-  }).strict()).min(1).max(100),
-}).strict();
+    unitPriceMinor: reviewedMinor.optional(),
+    basketDiscountMinor: reviewedMinor.optional(),
+  }).strict()).min(1).max(100).refine(
+    rows => rows.slice(1).every(row => row.basketDiscountMinor === undefined),
+    { message: 'Sepet indirimi yalnızca ilk kalemde belirtilir.' },
+  ),
+}).strict().refine(value => !value.recoverable || Boolean(value.requestKey), { message: 'Tekrar kontrol edilebilen istek için anahtar gereklidir.', path: ['requestKey'] });
 
 export const orderRequestApproveBody = z.object({ adminName: optionalActor }).strict();
 export const orderRequestRejectBody = z.object({ adminName: optionalActor, reason: z.string().trim().max(500).optional() }).strict();
@@ -67,8 +63,9 @@ export const tableStatusUpdateBody = z.object({
 
 export const settingsUpdateBody = z.object({
   serviceFeeType: z.enum(['PERCENT', 'FIXED']).optional(),
-  serviceFeeValue: nonNegativeMoney.optional(),
-  isServiceFeeEnabled: z.boolean().optional(),
+  // Compatibility only for disabling a legacy setting; no automatic fees on new baskets.
+  serviceFeeValue: z.literal(0).optional(),
+  isServiceFeeEnabled: z.literal(false).optional(),
 }).strict();
 
 export const promotionCreateBody = z.object({
@@ -85,9 +82,8 @@ export const promotionCreateBody = z.object({
 
 export const promotionUpdateBody = promotionCreateBody.partial().strict();
 
-export const kitchenTicketUpdateBody = z.object({
-  status: z.enum(['NEW', 'PREPARING', 'READY', 'SERVED', 'CANCELLED']),
-}).strict();
+const kitchenState = z.enum(['NEW', 'PREPARING', 'READY', 'SERVED', 'CANCELLED']);
+export const kitchenTicketUpdateBody = z.object({status:kitchenState,expectedStatus:kitchenState}).strict();
 
 export const promotionValidateBody = z.object({
   tableCode: id,

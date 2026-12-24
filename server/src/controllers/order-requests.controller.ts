@@ -1,54 +1,29 @@
+import { guestVisit } from '../middleware/guest-auth.js';
+import { isOpaqueToken } from '../auth/tokens.js';
 import { Router } from 'express';
 import { prisma } from '../lib/prisma.js';
-import { hasAdminAuth } from '../middleware/admin-auth.js';
+import { requireAdminAuth,allowRoles,staffOf } from '../middleware/admin-auth.js';
 import { realtimeGateway } from '../lib/realtime.js';
 import { getAuditRequestContext, writeAuditLog } from '../lib/audit.js';
 import { incrementMetric } from '../lib/metrics.js';
 import { validate } from '../middleware/validate.js';
 import { orderRequestApproveBody, orderRequestCreateBody, orderRequestRejectBody, params } from '../schemas/api.js';
 
-type RequestedItem = {
-  menuItemId: string;
-  quantity: number;
-  optionIds?: string[];
-};
-
-async function getServiceFee(restaurantId: string, subtotal: number) {
-  const settings = await prisma.restaurantSettings.findUnique({ where: { restaurantId } });
-  if (!settings?.isServiceFeeEnabled) return 0;
-  const value = Number(settings.serviceFeeValue);
-  return settings.serviceFeeType === 'FIXED' ? value : subtotal * (value / 100);
-}
-
-async function getDiscount(restaurantId: string, subtotal: number, couponCode?: string | null) {
-  if (!couponCode?.trim()) return 0;
-  const now = new Date();
-  const promotion = await prisma.promotion.findFirst({
-    where: {
-      restaurantId,
-      code: couponCode.trim().toUpperCase(),
-      isActive: true,
-      minOrderAmount: { lte: subtotal },
-      OR: [{ startsAt: null }, { startsAt: { lte: now } }],
-      AND: [{ OR: [{ endsAt: null }, { endsAt: { gte: now } }] }],
-    },
-  });
-  if (!promotion) return 0;
-  if (promotion.usageLimit !== null && promotion.usedCount >= promotion.usageLimit) return 0;
-  const value = Number(promotion.discountValue);
-  return Math.min(subtotal, promotion.discountType === 'FIXED' ? value : subtotal * (value / 100));
-}
+import { publishVisitCleanup } from '../services/visit-completion.js';
+import { approveRequest, createRequest, rejectRequest } from '../services/order-approval.service.js';
+import { OrderWorkflowError, type RequestedLine } from '../services/order-pricing.js';
 
 export const orderRequestsRouter = Router();
 
 orderRequestsRouter.post('/', validate({ body: orderRequestCreateBody }), async (req, res, next) => {
   try {
-    const { tableId, requestedBy, note, couponCode, items } = req.body as {
+    const { tableId, requestKey, requestedBy, note, couponCode, items } = req.body as {
       tableId?: string;
+      requestKey?: string;
       requestedBy?: string;
       note?: string;
       couponCode?: string;
-      items?: RequestedItem[];
+      items?: RequestedLine[];
     };
 
     if (!tableId || !Array.isArray(items) || items.length === 0) {
@@ -56,59 +31,40 @@ orderRequestsRouter.post('/', validate({ body: orderRequestCreateBody }), async 
       return;
     }
 
+    const visit=await guestVisit(req,res); if(!visit)return;
+    if(!isOpaqueToken(tableId)||visit.tableSession.status!=='OPEN'){res.status(404).json({message:'Masa bulunamadı.'});return;}
     const table = await prisma.table.findFirst({
       where: {
-        OR: [{ id: tableId }, { code: tableId }, { qrToken: tableId }],
+        id:visit.tableSession.tableId, qrToken:tableId,
       },
       include: {
         restaurant: true,
         sessions: {
-          where: { status: 'OPEN' },
+          where: { id:visit.tableSessionId, status: 'OPEN' },
           take: 1,
           orderBy: { openedAt: 'desc' },
         },
       },
     });
 
-    if (!table || table.sessions.length === 0) {
+    if (!table || table.qrToken !== tableId || table.sessions.length === 0) {
       res.status(404).json({ message: 'Open table session not found' });
       return;
     }
 
-    const menuItems = await prisma.menuItem.findMany({
-      where: {
-        id: { in: items.map((item) => item.menuItemId) },
-        restaurantId: table.restaurantId,
-      },
+    const { request: orderRequest, created } = await createRequest({
+      restaurantId: table.restaurantId, sessionId: table.sessions[0].id,
+      requestKey, requestedBy, note, couponCode, lines: items,
+      recoveryGuestId: req.body.recoverable === true ? visit.id : undefined,
     });
 
-    const menuItemMap = new Map(menuItems.map((item) => [item.id, item]));
-    for (const item of items) {
-      const menuItem = menuItemMap.get(item.menuItemId);
-      if (!menuItem || !menuItem.isActive || menuItem.isOutOfStock) {
-        res.status(400).json({ message: `Menu item unavailable: ${item.menuItemId}` });
-        return;
-      }
-    }
-
-    const orderRequest = await prisma.orderRequest.create({
-      data: {
-        restaurantId: table.restaurantId,
-        tableSessionId: table.sessions[0].id,
-        requestedBy,
-        note,
-        couponCode: couponCode?.trim().toUpperCase() || null,
-        items,
-      },
-    });
-
+    if (!created) { res.json(orderRequest); return; }
     await writeAuditLog({
       restaurantId: table.restaurantId,
-      actorId: requestedBy,
       action: 'order_request.create',
       entityType: 'OrderRequest',
       entityId: orderRequest.id,
-      payload: { tableId: table.id, sessionId: table.sessions[0].id, items, couponCode: orderRequest.couponCode },
+      payload: { count:items.length, status:'PENDING_APPROVAL' },
       ...getAuditRequestContext(req),
     });
 
@@ -128,17 +84,19 @@ orderRequestsRouter.post('/', validate({ body: orderRequestCreateBody }), async 
 
     res.status(201).json(orderRequest);
   } catch (error) {
+    if (error instanceof OrderWorkflowError) { res.status(error.status).json({ message: error.message, ...(error.code ? { code: error.code } : {}) }); return; }
     next(error);
   }
 });
 
+orderRequestsRouter.use(requireAdminAuth,allowRoles('OWNER','CASHIER','WAITER'));
+
 orderRequestsRouter.get('/', async (req, res, next) => {
-  if (!hasAdminAuth(req, res)) return;
   try {
     const status = typeof req.query.status === 'string' ? req.query.status : 'PENDING_APPROVAL';
 
     const requests = await prisma.orderRequest.findMany({
-      where: { status: status as any },
+      where: { restaurantId:staffOf(req).restaurantId, status: status as any },
       orderBy: { createdAt: 'desc' },
       include: {
         tableSession: {
@@ -149,17 +107,17 @@ orderRequestsRouter.get('/', async (req, res, next) => {
 
     res.json(requests);
   } catch (error) {
+    if (error instanceof OrderWorkflowError) { res.status(error.status).json({ message: error.message, ...(error.code ? { code: error.code } : {}) }); return; }
     next(error);
   }
 });
 
 orderRequestsRouter.post('/:id/approve', validate({ params: params.orderRequestId, body: orderRequestApproveBody }), async (req, res, next) => {
-  if (!hasAdminAuth(req, res)) return;
   try {
     const requestId = String(req.params.id);
-    const { adminName } = req.body as { adminName?: string };
+    const adminName = staffOf(req).id;
     const request = await prisma.orderRequest.findUnique({
-      where: { id: requestId },
+      where: { id: requestId,restaurantId:staffOf(req).restaurantId },
       include: {
         tableSession: { include: { table: true } },
       },
@@ -171,137 +129,11 @@ orderRequestsRouter.post('/:id/approve', validate({ params: params.orderRequestI
     }
 
     if (request.status !== 'PENDING_APPROVAL') {
-      res.status(400).json({ message: 'Order request is not pending' });
+      res.status(409).json({ message: 'Bu istek daha önce işlendi.' });
       return;
     }
 
-    const parsedItems = Array.isArray(request.items) ? request.items : [];
-
-    const approvedOrder = await prisma.$transaction(async (tx) => {
-      let order = await tx.order.findFirst({
-        where: {
-          sessionId: request.tableSessionId,
-          status: { in: ['OPEN', 'PARTIALLY_PAID'] },
-        },
-        include: { items: true },
-      });
-
-      if (!order) {
-        order = await tx.order.create({
-          data: {
-            restaurantId: request.restaurantId,
-            sessionId: request.tableSessionId,
-            status: 'OPEN',
-            subtotal: 0,
-            total: 0,
-            remaining: 0,
-            paidTotal: 0,
-          },
-          include: { items: true },
-        });
-      }
-
-      for (const item of parsedItems as RequestedItem[]) {
-        const menuItem = await tx.menuItem.findUnique({
-          where: { id: item.menuItemId },
-          include: {
-            optionGroups: {
-              where: { isActive: true },
-              include: { options: { where: { isActive: true } } },
-            },
-          },
-        });
-        if (!menuItem) continue;
-
-        const quantity = Math.max(1, Math.floor(item.quantity));
-        const selectedOptionIds = new Set(item.optionIds ?? []);
-        const selectedOptions = menuItem.optionGroups.flatMap((group) => {
-          const options = group.options.filter((option) => selectedOptionIds.has(option.id));
-          if (group.isRequired && options.length < group.minSelect) {
-            throw new Error(`Required option missing: ${group.name}`);
-          }
-          if (options.length > group.maxSelect) {
-            throw new Error(`Too many options selected: ${group.name}`);
-          }
-          if (group.type === 'SINGLE' && options.length > 1) {
-            throw new Error(`Only one option can be selected: ${group.name}`);
-          }
-          return options.map((option) => ({ group: group.name, name: option.name, priceDelta: Number(option.priceDelta) }));
-        });
-        const optionTotal = selectedOptions.reduce((sum, option) => sum + option.priceDelta, 0);
-        const unitPrice = Number(menuItem.price) + optionTotal;
-        const optionNotes = selectedOptions.length > 0 ? selectedOptions.map((option) => `${option.group}: ${option.name}`).join(', ') : null;
-        const existingLine = await tx.orderItem.findFirst({
-          where: {
-            orderId: order.id,
-            menuItemId: menuItem.id,
-            unitPriceSnapshot: unitPrice,
-            notes: optionNotes,
-          },
-        });
-
-        if (existingLine) {
-          const nextQuantity = existingLine.quantity + quantity;
-          const nextLineTotal = Number(existingLine.lineTotal) + unitPrice * quantity;
-          const nextPaidQuantity = Math.min(existingLine.paidQuantity, nextQuantity);
-
-          await tx.orderItem.update({
-            where: { id: existingLine.id },
-            data: {
-              quantity: nextQuantity,
-              lineTotal: nextLineTotal,
-              paidQuantity: nextPaidQuantity,
-              status: nextPaidQuantity >= nextQuantity ? 'PAID' : nextPaidQuantity > 0 ? 'PARTIALLY_PAID' : 'OPEN',
-              version: { increment: 1 },
-            },
-          });
-        } else {
-          await tx.orderItem.create({
-            data: {
-              orderId: order.id,
-              menuItemId: menuItem.id,
-              nameSnapshot: selectedOptions.length > 0 ? `${menuItem.name} (${selectedOptions.map((option) => option.name).join(', ')})` : menuItem.name,
-              unitPriceSnapshot: unitPrice,
-              quantity,
-              lineTotal: unitPrice * quantity,
-              notes: optionNotes,
-              selectedOptions: selectedOptions as never,
-            },
-          });
-        }
-      }
-
-      const updatedItems = await tx.orderItem.findMany({ where: { orderId: order.id } });
-      const subtotal = updatedItems.reduce((sum, item) => sum + Number(item.lineTotal), 0);
-      const discount = await getDiscount(request.restaurantId, subtotal, request.couponCode);
-      const serviceFee = await getServiceFee(request.restaurantId, subtotal);
-      const total = Math.max(0, subtotal + serviceFee - discount);
-
-      const updatedOrder = await tx.order.update({
-        where: { id: order.id },
-        data: {
-          subtotal,
-          discount,
-          serviceFee,
-          total,
-          remaining: total,
-          status: 'OPEN',
-          version: { increment: 1 },
-        },
-        include: { items: true },
-      });
-
-      await tx.orderRequest.update({
-        where: { id: request.id },
-        data: {
-          status: 'APPROVED',
-          orderId: order.id,
-          approvedBy: adminName,
-        },
-      });
-
-      return updatedOrder;
-    });
+    const approvedOrder = await approveRequest(request, adminName);
 
     realtimeGateway.emitToTable(request.tableSession.table.id, 'order.updated', {
       orderId: approvedOrder.id,
@@ -329,23 +161,24 @@ orderRequestsRouter.post('/:id/approve', validate({ params: params.orderRequestI
       action: 'order_request.approve',
       entityType: 'OrderRequest',
       entityId: request.id,
-      payload: { orderId: approvedOrder.id, tableId: request.tableSession.table.id, status: 'APPROVED' },
+      payload: { status:'APPROVED' },
       ...getAuditRequestContext(req),
     });
 
     res.json(approvedOrder);
   } catch (error) {
+    if (error instanceof OrderWorkflowError) { res.status(error.status).json({ message: error.message, ...(error.code ? { code: error.code } : {}) }); return; }
     next(error);
   }
 });
 
 orderRequestsRouter.post('/:id/reject', validate({ params: params.orderRequestId, body: orderRequestRejectBody }), async (req, res, next) => {
-  if (!hasAdminAuth(req, res)) return;
   try {
     const requestId = String(req.params.id);
-    const { adminName, reason } = req.body as { adminName?: string; reason?: string };
+    const adminName = staffOf(req).id;
+    const { reason } = req.body as {reason?:string};
     const request = await prisma.orderRequest.findUnique({
-      where: { id: requestId },
+      where: { id: requestId,restaurantId:staffOf(req).restaurantId },
       include: { tableSession: { include: { table: true } } },
     }) as any;
 
@@ -354,14 +187,8 @@ orderRequestsRouter.post('/:id/reject', validate({ params: params.orderRequestId
       return;
     }
 
-    const updated = await prisma.orderRequest.update({
-      where: { id: request.id },
-      data: {
-        status: 'REJECTED',
-        rejectedBy: adminName,
-        rejectedReason: reason,
-      },
-    });
+    const updated = await rejectRequest(request, adminName, reason);
+    if (updated.cleaning) publishVisitCleanup(request.restaurantId,updated.tableId);
 
     realtimeGateway.emitToTable(request.tableSession.table.id, 'order-request.updated', {
       tableId: request.tableSession.table.id,
@@ -381,12 +208,13 @@ orderRequestsRouter.post('/:id/reject', validate({ params: params.orderRequestId
       action: 'order_request.reject',
       entityType: 'OrderRequest',
       entityId: request.id,
-      payload: { tableId: request.tableSession.table.id, status: 'REJECTED', reason },
+      payload: { status:'REJECTED' },
       ...getAuditRequestContext(req),
     });
 
     res.json(updated);
   } catch (error) {
+    if (error instanceof OrderWorkflowError) { res.status(error.status).json({ message: error.message, ...(error.code ? { code: error.code } : {}) }); return; }
     next(error);
   }
 });

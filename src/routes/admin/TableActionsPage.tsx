@@ -1,3 +1,4 @@
+import { useStaffIdentity } from '../../features/staff/StaffContext';
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { getAdminTableActions, updateAdminTableAction } from '../../api/admin-table-actions';
@@ -5,6 +6,7 @@ import type { TableActionDto, TableActionStatus, TableActionType } from '../../a
 import { getAdminSocket } from '../../lib/socket';
 
 export function TableActionsPage() {
+  const staff=useStaffIdentity();
   const [actions, setActions] = useState<TableActionDto[]>([]);
   const [status, setStatus] = useState<TableActionStatus | 'ALL'>('OPEN');
   const [error, setError] = useState<string | null>(null);
@@ -20,12 +22,8 @@ export function TableActionsPage() {
   }, []);
 
   useEffect(() => {
-    const restaurantId = actions[0]?.restaurantId;
-    if (!restaurantId) return;
-
     const socket = getAdminSocket();
     socket.connect();
-    socket.emit('admin:join', restaurantId);
 
     const onActionChanged = () => {
       void refresh().catch((err) => setError(err instanceof Error ? err.message : 'Masa istekleri güncellenemedi'));
@@ -39,7 +37,7 @@ export function TableActionsPage() {
       socket.off('table.action.updated', onActionChanged);
       socket.disconnect();
     };
-  }, [actions[0]?.restaurantId, status]);
+  }, [status]);
 
   const updateStatus = async (actionId: string, nextStatus: TableActionStatus) => {
     setSavingId(actionId);
@@ -63,7 +61,7 @@ export function TableActionsPage() {
         </div>
         <div className="flex flex-wrap gap-2">
           <Link to="/admin/dashboard" className="rounded-xl border px-3 py-2 text-sm font-medium">Dashboard</Link>
-          <Link to="/admin/reports" className="rounded-xl border px-3 py-2 text-sm font-medium">Raporlar</Link>
+          {staff.role!=='WAITER' && <Link to="/admin/reports" className="rounded-xl border px-3 py-2 text-sm font-medium">Raporlar</Link>}
         </div>
       </div>
 

@@ -6,10 +6,14 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc -p tsconfig.json",
-    "test": "node --import tsx --test \"src/**/*.test.ts\"",
+    "test": "node --import tsx --test \"src/**/*.test.ts\" \"scripts/*.test.mjs\"",
     "start": "node dist/index.js",
     "prisma:generate": "prisma generate --config ../prisma.config.ts",
-    "seed:demo": "tsx src/seed.ts"
+    "seed:demo": "node --import tsx src/seed.ts",
+    "staff": "node --import tsx src/cli/staff.ts",
+    "qr:rotate": "node --import tsx src/cli/rotate-qr.ts",
+    "db:preflight": "node scripts/migration-preflight.mjs",
+    "db:retention:check": "node scripts/retention-inventory.mjs"
   },
   "dependencies": {
     "@prisma/adapter-mariadb": "^7.8.0",
@@ -25,6 +29,8 @@
     "@types/cors": "^2.8.17",
     "@types/express": "^5.0.1",
     "@types/node": "^22.13.10",
+    "mariadb": "3.4.5",
+    "socket.io-client": "^4.8.4",
     "tsx": "^4.19.3",
     "typescript": "^5.8.2"
   }

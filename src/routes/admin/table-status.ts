@@ -31,8 +31,8 @@ export function getTableStatusStyles(status: string) {
       };
     case 'AVAILABLE':
       return {
-        card: 'border-rose-200/80 bg-rose-50/80 text-rose-900',
-        badge: 'bg-rose-100/90 text-rose-800',
+        card: 'border-slate-200 bg-slate-50/60 text-slate-800',
+        badge: 'bg-emerald-50 text-emerald-800',
       };
     case 'CLEANING':
       return {

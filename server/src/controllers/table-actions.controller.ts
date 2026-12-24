@@ -1,8 +1,9 @@
 import { Router } from 'express';
 import { prisma } from '../lib/prisma.js';
 import { realtimeGateway } from '../lib/realtime.js';
-import { hasAdminAuth } from '../middleware/admin-auth.js';
-import { paymentService } from '../services/payment.service.js';
+import { staffOf } from '../middleware/admin-auth.js';
+import { guestVisit } from '../middleware/guest-auth.js';
+import { isOpaqueToken } from '../auth/tokens.js';
 import { getAuditRequestContext, writeAuditLog } from '../lib/audit.js';
 import { validate } from '../middleware/validate.js';
 import { params, tableActionCreateBody, tableActionUpdateBody } from '../schemas/api.js';
@@ -39,21 +40,24 @@ tableActionsRouter.post('/:tableCode/actions', validate({ params: params.tableCo
       return;
     }
 
+    const visit=await guestVisit(req,res); if(!visit)return;
+    if(!isOpaqueToken(tableCode) || visit.tableSession.status!=='OPEN'){res.status(404).json({message:'Masa bulunamadı.'});return;}
     const table = await prisma.table.findFirst({
-      where: { OR: [{ code: tableCode }, { id: tableCode }, { qrToken: tableCode }] },
+      where: { id:visit.tableSession.tableId,qrToken:tableCode },
       include: { restaurant: true },
     });
 
-    if (!table) {
+    if (!table || table.qrToken !== tableCode) {
       res.status(404).json({ message: 'Table not found' });
       return;
     }
 
     const session = await prisma.tableSession.findFirst({
-      where: { tableId: table.id, status: 'OPEN' },
+      where: { id:visit.tableSessionId, tableId: table.id, status: 'OPEN' },
       orderBy: { openedAt: 'desc' },
     });
 
+    if (!session) {res.status(409).json({message:'Masa oturumu kapanmış.'});return;}
     const existingOpen = await prisma.tableAction.findFirst({
       where: {
         tableId: table.id,
@@ -85,7 +89,7 @@ tableActionsRouter.post('/:tableCode/actions', validate({ params: params.tableCo
       action: 'table_action.create',
       entityType: 'TableAction',
       entityId: action.id,
-      payload: { tableId: table.id, sessionId: session?.id, type, message: cleanMessage },
+      payload: { type, status:'OPEN' },
       ...getAuditRequestContext(req),
     });
 
@@ -110,13 +114,12 @@ tableActionsRouter.post('/:tableCode/actions', validate({ params: params.tableCo
 });
 
 adminTableActionsRouter.get('/', async (req, res, next) => {
-  if (!hasAdminAuth(req, res)) return;
 
   try {
     const status = req.query.status;
     const where = isTableActionStatus(status) ? { status } : {};
     const actions = await prisma.tableAction.findMany({
-      where,
+      where:{...where,restaurantId:staffOf(req).restaurantId},
       orderBy: { createdAt: 'desc' },
       take: 100,
       include: {
@@ -132,7 +135,6 @@ adminTableActionsRouter.get('/', async (req, res, next) => {
 });
 
 adminTableActionsRouter.patch('/:actionId', validate({ params: params.actionId, body: tableActionUpdateBody }), async (req, res, next) => {
-  if (!hasAdminAuth(req, res)) return;
 
   try {
     const actionId = String(req.params.actionId);
@@ -143,7 +145,7 @@ adminTableActionsRouter.patch('/:actionId', validate({ params: params.actionId, 
     }
 
     const existingAction = await prisma.tableAction.findUnique({
-      where: { id: actionId },
+      where: { id: actionId, restaurantId:staffOf(req).restaurantId },
       include: {
         table: true,
         session: true,
@@ -156,11 +158,11 @@ adminTableActionsRouter.patch('/:actionId', validate({ params: params.actionId, 
     }
 
     const action = await prisma.tableAction.update({
-      where: { id: actionId },
+      where: { id: actionId, restaurantId:staffOf(req).restaurantId },
       data: {
         status,
         resolvedAt: status === 'RESOLVED' || status === 'CANCELLED' ? new Date() : null,
-        resolvedBy: typeof resolvedBy === 'string' ? resolvedBy : undefined,
+        resolvedBy: staffOf(req).id,
       },
       include: {
         table: true,
@@ -170,7 +172,7 @@ adminTableActionsRouter.patch('/:actionId', validate({ params: params.actionId, 
 
     await writeAuditLog({
       restaurantId: action.restaurantId,
-      actorId: typeof resolvedBy === 'string' ? resolvedBy : undefined,
+      actorId: staffOf(req).id,
       action: 'table_action.update',
       entityType: 'TableAction',
       entityId: action.id,
@@ -178,17 +180,7 @@ adminTableActionsRouter.patch('/:actionId', validate({ params: params.actionId, 
       ...getAuditRequestContext(req),
     });
 
-    if (existingAction.type === 'REQUEST_BILL' && status === 'RESOLVED') {
-      try {
-        await paymentService.cashSettleTable(existingAction.tableId, 'Hesap İsteği Çözüldü', getAuditRequestContext(req));
-      } catch (settleError) {
-        const message = settleError instanceof Error ? settleError.message : '';
-        if (!message.includes('Open order not found') && !message.includes('Order already settled')) {
-          throw settleError;
-        }
-      }
-    }
-
+    // Marking a request as handled never records money. Cashier explicitly captures a tender separately.
     realtimeGateway.emitToRestaurant(action.restaurantId, 'table.action.updated', {
       restaurantId: action.restaurantId,
       tableId: action.tableId,

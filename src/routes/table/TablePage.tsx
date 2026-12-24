@@ -3,25 +3,26 @@ import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { getSocket } from '../../lib/socket';
 import { getTableContext } from '../../api/tables';
-import { ItemSplitSelector } from '../../features/split-bill/ItemSplitSelector';
+import { ApiError } from '../../api/client';
+import { BillPaymentChoices } from '../../features/split-bill/BillPaymentChoices';
 import { formatMoney } from '../../functions/currency';
-import { calculateOrderTotals, calculateSelectedAmount } from '../../functions/billing';
-import type { BillItem, SelectedItem } from '../../types/billing';
+import { calculateOrderTotals } from '../../functions/billing';
+import type { BillItem } from '../../types/billing';
+import { lastOrderRequest } from '../../functions/order-attempt';
 import type { ApiOrder } from '../../api/orders';
 import { createTableAction, type TableActionType } from '../../api/table-actions';
 
-const DEMO_TABLE_CODE = '12';
-
 export function TablePage() {
-  const { tableCode = DEMO_TABLE_CODE } = useParams();
+  const { tableCode = '' } = useParams();
   const navigate = useNavigate();
-  const [submitted, setSubmitted] = useState(false);
   const [items, setItems] = useState<BillItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [poll, setPoll] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [tableInfo, setTableInfo] = useState<{ id: string; code: string; restaurantId: string } | null>(null);
   const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
   const [activeOrder, setActiveOrder] = useState<ApiOrder | null>(null);
+  const [requestState, setRequestState] = useState<string | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSending, setActionSending] = useState<TableActionType | null>(null);
@@ -44,10 +45,13 @@ export function TablePage() {
 
   const applyContext = (context: Awaited<ReturnType<typeof getTableContext>>) => {
     setTableInfo(context.table);
+    const myRequest = context.session ? lastOrderRequest(context.session.id) : null;
+    const status = context.session?.orderRequests?.find(r => r.id === myRequest)?.status;
+    setRequestState(status ?? null);
     setActiveOrderId(context.activeOrder?.id ?? null);
     setActiveOrder(context.activeOrder);
     setItems(
-      (context.activeOrder?.items ?? []).map((item) => ({
+      (context.activeOrder?.items ?? []).filter(item => item.status !== 'CANCELLED').map((item) => ({
         id: item.groupKey ?? item.id,
         groupKey: item.groupKey ?? item.id,
         name: item.nameSnapshot,
@@ -60,7 +64,8 @@ export function TablePage() {
 
   useEffect(() => {
     let mounted = true;
-
+    setLoading(true);
+    setActiveOrder(null); setActiveOrderId(null); setItems([]); setTableInfo(null); setRequestState(null);
     const loadContext = async () => {
       try {
         const context = await getTableContext(tableCode);
@@ -82,17 +87,29 @@ export function TablePage() {
     return () => {
       mounted = false;
     };
-  }, [tableCode]);
+  }, [tableCode, poll]);
 
   useEffect(() => {
     if (!tableInfo?.id) return;
 
     const socket = getSocket();
     socket.connect();
-    socket.emit('table:join', tableInfo.id);
 
+    let listening = true;
+    let refreshVersion = 0;
     const refreshContext = () => {
-      void getTableContext(tableCode).then(applyContext);
+      const version = ++refreshVersion;
+      void getTableContext(tableCode).then(context => {
+        if (!listening || version !== refreshVersion) return;
+        applyContext(context); setError(null);
+      }).catch(err => {
+        if (!listening || version !== refreshVersion) return;
+        if (err instanceof ApiError && [401,403,404,423].includes(err.status)) {
+          // The payment can close the visit between a socket event and this read.
+          setActiveOrder(null); setActiveOrderId(null); setItems([]); setRequestState(null); setTableInfo(null);
+        }
+        setError(err instanceof Error ? err.message : 'Adisyon yenilenemedi. Tekrar kontrol edin.');
+      });
     };
 
     const onOrderUpdated = () => refreshContext();
@@ -102,12 +119,17 @@ export function TablePage() {
       setActionMessage('Masa isteğiniz restoran ekibi tarafından güncellendi.');
     };
 
+    socket.on('table.updated', onOrderUpdated);
+    socket.on('order-request.updated', onOrderUpdated);
     socket.on('order.updated', onOrderUpdated);
     socket.on('payment.updated', onPaymentUpdated);
     socket.on('kitchen.ticket.updated', onKitchenUpdated);
     socket.on('table.action.updated', onTableActionUpdated);
 
     return () => {
+      listening = false;
+      socket.off('table.updated', onOrderUpdated);
+      socket.off('order-request.updated', onOrderUpdated);
       socket.off('order.updated', onOrderUpdated);
       socket.off('payment.updated', onPaymentUpdated);
       socket.off('kitchen.ticket.updated', onKitchenUpdated);
@@ -121,7 +143,10 @@ export function TablePage() {
 
     const socket = getSocket();
     socket.connect();
-    socket.emit('order:join', activeOrderId);
+    const joinOrder=()=>socket.emit('order:join',activeOrderId);
+    socket.on('connect',joinOrder);
+    if(socket.connected)joinOrder();
+    return ()=>{socket.off('connect',joinOrder);};
   }, [tableInfo?.id, activeOrderId]);
 
   const submitTableAction = async (type: TableActionType, message?: string) => {
@@ -154,7 +179,7 @@ export function TablePage() {
           <div className="flex items-start justify-between gap-3">
             <div>
               <p className="text-xs font-semibold uppercase tracking-[0.2em] text-white/70">QR Masa</p>
-              <h1 className="mt-2 text-3xl font-semibold">Masa {tableCode}</h1>
+              <h1 className="mt-2 text-3xl font-semibold">{tableInfo ? 'Masa ' + tableInfo.code : 'Masa hesabı'}</h1>
               <p className="mt-2 max-w-sm text-sm text-white/75">Canlı adisyonunuz, sipariş durumları ve masa istekleri burada.</p>
             </div>
             <Link to="/admin/dashboard" className="rounded-full bg-white/10 px-3 py-1.5 text-xs font-medium text-white/70 ring-1 ring-white/20">
@@ -172,12 +197,16 @@ export function TablePage() {
         <div className="grid gap-3 p-4 sm:grid-cols-4 md:p-6">
           <Stat label="Ara Toplam" value={formatMoney(totals.subtotal)} />
           <Stat label="İndirim" value={formatMoney(totals.discount)} />
-          <Stat label="Servis" value={formatMoney(totals.serviceFee)} />
-          <Stat label="Toplam" value={formatMoney(totals.total)} />
+          <Stat label="Ödenen" value={formatMoney(Number(activeOrder?.paidTotal ?? 0))} />
+          <Stat label="Kalan" value={formatMoney(Number(activeOrder?.remaining ?? 0))} />
         </div>
 
+        {requestState && <p role="status" className="mx-4 mb-3 rounded-xl bg-slate-50 p-3 text-sm md:mx-6"><strong>Son sipariş isteğiniz: </strong>
+          {requestState === 'APPROVED' ? 'Restoran onayladı; ürünler adisyona eklendi.' : requestState === 'REJECTED' ? 'Restoran reddetti; adisyona ücret eklenmedi.' : requestState === 'PENDING_APPROVAL' ? 'Restoranın onayı bekleniyor; henüz adisyona eklenmedi.' : 'İstek iptal edildi.'}</p>}
+        {totals.serviceFee > 0 && <p className="mx-4 mb-3 text-xs text-slate-600 md:mx-6">Önceden kaydedilmiş servis bedeli: {formatMoney(totals.serviceFee)}. Yeni siparişlere servis bedeli eklenmez.</p>}
+        {!loading && !error && !activeOrder && <p role="status" className="mx-4 mb-4 rounded-xl bg-slate-50 p-3 text-sm text-slate-600 md:mx-6">Açık adisyon yok. Menüden gönderdiğiniz istek restoran onayından sonra burada görünür.</p>}
         {loading ? <p className="mx-4 mb-4 rounded-2xl bg-slate-50 px-4 py-3 text-sm text-slate-500 md:mx-6">Adisyon yükleniyor...</p> : null}
-        {error ? <p className="mx-4 mb-4 rounded-2xl bg-rose-50 px-4 py-3 text-sm text-rose-700 md:mx-6">{error}</p> : null}
+        {error ? <p className="mx-4 mb-4 rounded-2xl bg-rose-50 px-4 py-3 text-sm text-rose-700 md:mx-6" role="status">{error} <button type="button" onClick={() => setPoll(n => n+1)} className="ml-1 underline">Yeniden kontrol et</button></p> : null}
       </section>
 
       <section className="rounded-[2rem] bg-white p-4 shadow-sm ring-1 ring-slate-200 md:p-6">
@@ -191,7 +220,7 @@ export function TablePage() {
         <div className="mt-4 grid gap-3 sm:grid-cols-2">
           <button
             type="button"
-            disabled={actionSending === 'CALL_WAITER' || sentActionTypes.includes('CALL_WAITER')}
+            disabled={Boolean(error) || loading || !tableInfo || actionSending === 'CALL_WAITER' || sentActionTypes.includes('CALL_WAITER')}
             onClick={() => void submitTableAction('CALL_WAITER')}
             className="min-h-14 rounded-2xl bg-brand-700 px-4 py-3 text-sm font-semibold text-white shadow-sm disabled:cursor-not-allowed disabled:opacity-60"
           >
@@ -199,7 +228,7 @@ export function TablePage() {
           </button>
           <button
             type="button"
-            disabled={actionSending === 'REQUEST_BILL' || sentActionTypes.includes('REQUEST_BILL')}
+            disabled={Boolean(error) || loading || !tableInfo || actionSending === 'REQUEST_BILL' || sentActionTypes.includes('REQUEST_BILL')}
             onClick={() => void submitTableAction('REQUEST_BILL')}
             className="min-h-14 rounded-2xl bg-slate-900 px-4 py-3 text-sm font-semibold text-white shadow-sm disabled:cursor-not-allowed disabled:opacity-60"
           >
@@ -216,7 +245,7 @@ export function TablePage() {
           />
           <button
             type="button"
-            disabled={actionSending === 'SEND_NOTE' || !noteText.trim() || sentActionTypes.includes('SEND_NOTE')}
+            disabled={Boolean(error) || loading || !tableInfo || actionSending === 'SEND_NOTE' || !noteText.trim() || sentActionTypes.includes('SEND_NOTE')}
             onClick={() => void submitTableAction('SEND_NOTE', noteText)}
             className="min-h-14 rounded-2xl border border-slate-900 px-4 py-3 text-sm font-semibold text-slate-900 disabled:cursor-not-allowed disabled:opacity-60"
           >
@@ -228,26 +257,11 @@ export function TablePage() {
         {actionError ? <p className="mt-3 rounded-2xl bg-rose-50 px-4 py-3 text-sm text-rose-700">{actionError}</p> : null}
       </section>
 
-      <ItemSplitSelector
-        items={items}
-        loading={submitted || loading}
-        onConfirm={async (selectedItems: SelectedItem[]) => {
-          setSubmitted(true);
-          await new Promise((resolve) => setTimeout(resolve, 800));
-          const selectedSubtotal = calculateSelectedAmount(items, selectedItems);
-
-          navigate('/checkout', {
-            state: {
-              orderId: activeOrderId ?? '',
-              tableId: tableCode,
-              splitType: 'ITEM_SPLIT',
-              selectedItems,
-              subtotal: selectedSubtotal,
-            },
-          });
-          setSubmitted(false);
-        }}
-      />
+      {!error && activeOrder && activeOrderId && Number(activeOrder.remaining) > 0 && (
+        <BillPaymentChoices key={activeOrderId} items={items} remaining={Number(activeOrder.remaining)}
+          orderId={activeOrderId} tableToken={tableCode} tableLabel={`Masa ${tableInfo?.code ?? ''}`}
+          onCheckout={state => navigate('/checkout', { state })} />
+      )}
 
       {activeOrder ? (
           <section className="rounded-[2rem] bg-white p-4 shadow-sm ring-1 ring-slate-200 md:p-6">
@@ -259,8 +273,8 @@ export function TablePage() {
                   <p className="font-medium">{item.nameSnapshot}</p>
                   {item.notes ? <p className="text-xs text-slate-500">{item.notes}</p> : null}
                 </div>
-                <span className={`w-fit rounded-full px-3 py-1 text-xs font-medium ${kitchenBadge(item.kitchenStatus ?? 'NEW')}`}>
-                  {kitchenLabel(item.kitchenStatus ?? 'NEW')}
+                <span className={`w-fit rounded-full px-3 py-1 text-xs font-medium ${kitchenBadge(item.status === 'CANCELLED' ? 'CANCELLED' : item.kitchenStatus ?? 'NEW')}`}>
+                  {item.status === 'CANCELLED' ? 'Adisyondan iptal edildi' : kitchenLabel(item.kitchenStatus ?? 'NEW')}
                 </span>
               </div>
             ))}
@@ -271,8 +285,8 @@ export function TablePage() {
       <div className="fixed inset-x-0 bottom-0 z-40 border-t border-slate-200 bg-white/95 px-4 py-3 shadow-[0_-12px_30px_rgba(15,23,42,0.12)] backdrop-blur md:hidden">
         <div className="mx-auto flex max-w-5xl items-center justify-between gap-3">
           <div>
-            <p className="text-xs text-slate-500">Adisyon toplamı</p>
-            <p className="text-lg font-semibold text-slate-950">{formatMoney(totals.total)}</p>
+            <p className="text-xs text-slate-500">Kalan hesap</p>
+            <p className="text-lg font-semibold text-slate-950">{formatMoney(Number(activeOrder?.remaining ?? 0))}</p>
           </div>
           <Link to={`/menu/${tableCode}`} className="rounded-2xl bg-black px-4 py-3 text-sm font-semibold text-white">
             Menü
@@ -298,7 +312,7 @@ function kitchenLabel(status: string) {
     case 'PREPARING': return 'Hazırlanıyor';
     case 'READY': return 'Hazır';
     case 'SERVED': return 'Servis edildi';
-    case 'CANCELLED': return 'İptal edildi';
+    case 'CANCELLED': return 'Mutfakta iptal · adisyon değişmedi';
     default: return status;
   }
 }

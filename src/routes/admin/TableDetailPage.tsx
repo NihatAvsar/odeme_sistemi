@@ -1,8 +1,11 @@
 // src/routes/admin/TableDetailPage.tsx
 import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
+import { LedgerIntegrityPanel } from '../../features/closing/LedgerIntegrityPanel';
+import { RegisterTender } from '../../features/closing/RegisterTender';
+import { useStaffIdentity } from '../../features/staff/StaffContext';
 import { TableQrCard } from '../../components/qr/TableQrCard';
-import { cashSettleAdminTable, getAdminTable, updateAdminTableStatus, type AdminTableDto } from '../../api/admin';
+import { getAdminTable, updateAdminTableStatus, type AdminTableDto } from '../../api/admin';
 import { getTableQrUrl } from '../../functions/qr';
 import { adminButtonClass, adminPageClass, adminSecondaryButtonClass, adminSectionClass, adminStatCardClass, getAdminSummaryToneClasses } from './admin-theme';
 import { getTableStatusLabel, getTableStatusStyles } from './table-status';
@@ -10,16 +13,20 @@ import { getTableStatusLabel, getTableStatusStyles } from './table-status';
 export function TableDetailPage() {
   const { tableId = '' } = useParams();
   const [table, setTable] = useState<AdminTableDto | null>(null);
-  const [settling, setSettling] = useState(false);
+  const staff = useStaffIdentity();
+  const [error, setError] = useState('');
   const [updatingStatus, setUpdatingStatus] = useState(false);
 
   useEffect(() => {
     if (!tableId) return;
-    void getAdminTable(tableId).then(setTable);
+    let active = true;
+    setTable(null); setError('');
+    void getAdminTable(tableId).then(t => { if(active)setTable(t); }).catch(e => { if(active)setError(e instanceof Error ? e.message : 'Masa yüklenemedi.'); });
+    return () => { active=false; };
   }, [tableId]);
 
   if (!table) {
-    return <main className="mx-auto max-w-6xl p-4 md:p-8">Yükleniyor...</main>;
+    return <main className="mx-auto max-w-6xl p-4 md:p-8">{error||'Yükleniyor…'} <Link to="/admin/tables" className="underline">Masalara dön</Link></main>;
   }
 
   const activeOrder = table.sessions[0]?.orders[0];
@@ -46,24 +53,6 @@ export function TableDetailPage() {
           ) : null}
         </div>
         <div className="flex flex-wrap gap-2">
-          {activeOrder && !isCleaning ? (
-            <button
-              type="button"
-              disabled={settling}
-              onClick={async () => {
-                setSettling(true);
-                try {
-                  await cashSettleAdminTable(table.id);
-                  await getAdminTable(table.id).then(setTable);
-                } finally {
-                  setSettling(false);
-                }
-              }}
-              className={adminButtonClass}
-            >
-              {settling ? 'İşleniyor...' : 'Kasada Ödendi'}
-            </button>
-          ) : null}
           {table.status === 'AVAILABLE' || table.status === 'RESERVED' ? (
             <button
               type="button"
@@ -72,8 +61,8 @@ export function TableDetailPage() {
                 setUpdatingStatus(true);
                 try {
                   await updateAdminTableStatus(table.id, table.status === 'RESERVED' ? 'AVAILABLE' : 'RESERVED');
-                  await getAdminTable(table.id).then(setTable);
-                } finally {
+                  await getAdminTable(table.id).then(setTable); setError('');
+                } catch (e) { setError(e instanceof Error ? e.message : 'Masa güncellenemedi.'); } finally {
                   setUpdatingStatus(false);
                 }
               }}
@@ -85,6 +74,17 @@ export function TableDetailPage() {
           <Link to="/admin/dashboard" className={adminSecondaryButtonClass}>Dashboard</Link>
         </div>
       </div>
+
+      {error && <p role="alert" className="rounded-xl bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
+      {activeOrder && !isCleaning && (staff.role === 'OWNER' || staff.role === 'CASHIER') && (
+        <RegisterTender key={'register:' + activeOrder.id + ':' + activeOrder.remaining} tableId={table.id} tableCode={table.code}
+          orderId={activeOrder.id} remainingCents={Math.round(Number(activeOrder.remaining)*100)}
+          onRefresh={async () => { await getAdminTable(table.id).then(setTable); }} />
+      )}
+
+      {activeOrder && (staff.role === 'OWNER' || staff.role === 'CASHIER') && (
+        <LedgerIntegrityPanel key={'integrity:' + activeOrder.id + ':' + activeOrder.remaining} tableId={table.id} orderId={activeOrder.id} />
+      )}
 
       <section className="grid gap-4 md:grid-cols-3">
         <StatCard label="Masa Durumu" value={getTableStatusLabel(table.status)} tone="brand" />
@@ -137,10 +137,10 @@ export function TableDetailPage() {
             <h2 className="text-lg font-semibold">Masa QR Kodu</h2>
             <p className="mt-1 text-sm text-slate-600">Bu QR kod müşteriyi doğrudan masa adisyonuna yönlendirir.</p>
           </div>
-          <Link to={`/table/${table.code}`} className={adminSecondaryButtonClass}>Müşteri Ekranını Aç</Link>
+          <Link to={`/table/${table.qrToken}`} className={adminSecondaryButtonClass}>Müşteri Ekranını Aç</Link>
         </div>
         <div className="mt-5 max-w-sm">
-          <TableQrCard tableCode={table.code} tableName={table.name} url={getTableQrUrl(table.code)} />
+          <TableQrCard tableCode={table.code} tableName={table.name} url={getTableQrUrl(table.qrToken)} />
         </div>
       </section>
     </main>

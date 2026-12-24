@@ -18,7 +18,6 @@ export function TableQrCard({ tableCode, tableName, restaurantName, url, canvasI
         <QRCodeCanvas id={canvasId} value={url} size={192} level="H" includeMargin />
       </div>
       <p className="mt-4 text-sm font-medium text-slate-700">Menüyü görmek ve ödeme yapmak için okutun</p>
-      <p className="mt-3 break-all rounded-2xl bg-slate-50 px-3 py-2 text-xs text-slate-500">{url}</p>
     </div>
   );
 }

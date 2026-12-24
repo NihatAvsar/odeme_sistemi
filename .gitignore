@@ -10,12 +10,9 @@ coverage/
 # Environment files
 .env
 .env.*
+!.env.example
 
-# Package manifests
-package.json
-package-lock.json
-**/package.json
-**/package-lock.json
+# Package manifests and lockfiles belong in Git.
 
 # Logs
 *.log
@@ -34,3 +31,9 @@ Thumbs.db
 .vite/
 .eslintcache
 *.tsbuildinfo
+
+# Local end-to-end reports and build-generated tooling
+test-results/
+playwright-report/
+vite.config.js
+vite.config.d.ts

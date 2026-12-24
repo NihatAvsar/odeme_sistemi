@@ -11,19 +11,19 @@ export function validate(schemas: Schemas) {
   return (req: Request, res: Response, next: NextFunction) => {
     const body = schemas.body?.safeParse(req.body);
     if (body && !body.success) {
-      res.status(400).json({ message: 'Validation failed', code: 'VALIDATION_FAILED', issues: body.error.issues });
+      res.status(400).json({ message: 'Gönderilen bilgiler geçersiz.', code: 'VALIDATION_FAILED' });
       return;
     }
 
     const params = schemas.params?.safeParse(req.params);
     if (params && !params.success) {
-      res.status(400).json({ message: 'Validation failed', code: 'VALIDATION_FAILED', issues: params.error.issues });
+      res.status(400).json({ message: 'Gönderilen bilgiler geçersiz.', code: 'VALIDATION_FAILED' });
       return;
     }
 
     const query = schemas.query?.safeParse(req.query);
     if (query && !query.success) {
-      res.status(400).json({ message: 'Validation failed', code: 'VALIDATION_FAILED', issues: query.error.issues });
+      res.status(400).json({ message: 'Gönderilen bilgiler geçersiz.', code: 'VALIDATION_FAILED' });
       return;
     }
 

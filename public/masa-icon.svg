@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Masada Ödeme">
+  <rect width="64" height="64" rx="15" fill="#10221e"/>
+  <path d="M17 16v12m6-12v12m-12-12v12c0 5 2 7 6 7v14m6-21c0 4-2 7-6 7" fill="none" stroke="#f2cb79" stroke-width="3.5" stroke-linecap="round"/>
+  <path d="M30 17h22v33l-4-3-4 3-4-3-4 3-6-3z" fill="#fff9ec"/>
+  <path d="M35 26h12m-12 7h12m-6 7h6" fill="none" stroke="#22644d" stroke-width="3" stroke-linecap="round"/>
+</svg>

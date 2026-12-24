@@ -1,5 +1,4 @@
 import { fetchJSON } from './client';
-import { getAdminSecret } from './admin-auth';
 
 export type ReportRange = { from: string; to: string };
 
@@ -7,6 +6,8 @@ export type ReportSummaryDto = {
   from: string;
   to: string;
   totalRevenue: number;
+  tipTotal: number;
+  closedOrderCount: number;
   paymentCount: number;
   orderCount: number;
   averageCheck: number;
@@ -17,6 +18,7 @@ export type ReportSummaryDto = {
 export type DailyRevenueDto = {
   date: string;
   totalRevenue: number;
+  tipTotal: number;
   paymentCount: number;
 };
 
@@ -45,30 +47,39 @@ export type PaymentMethodDto = {
   total: number;
 };
 
-function buildQuery(range: ReportRange) {
-  return `?from=${encodeURIComponent(range.from)}&to=${encodeURIComponent(range.to)}`;
+export type ReportOverviewDto = {
+  summary: ReportSummaryDto;
+  days: DailyRevenueDto[];
+  products: ProductSalesDto[];
+  tables: TablePerformanceDto[];
+  methods: PaymentMethodDto[];
+};
+
+export function getReportOverview(range: ReportRange,signal:AbortSignal) {
+  return fetchJSON<ReportOverviewDto>('/api/admin/reports/overview'+buildQuery(range),{signal});
 }
 
-function adminHeaders() {
-  return { 'x-admin-secret': getAdminSecret() };
+function buildQuery(range: ReportRange) {
+  return `?fromDay=${encodeURIComponent(range.from)}&toDay=${encodeURIComponent(range.to)}`;
 }
+
 
 export async function getReportSummary(range: ReportRange) {
-  return fetchJSON<ReportSummaryDto>(`/api/admin/reports/summary${buildQuery(range)}`, { headers: adminHeaders() });
+  return fetchJSON<ReportSummaryDto>(`/api/admin/reports/summary${buildQuery(range)}`);
 }
 
 export async function getDailyRevenue(range: ReportRange) {
-  return fetchJSON<DailyRevenueDto[]>(`/api/admin/reports/daily-revenue${buildQuery(range)}`, { headers: adminHeaders() });
+  return fetchJSON<DailyRevenueDto[]>(`/api/admin/reports/daily-revenue${buildQuery(range)}`);
 }
 
 export async function getProductSales(range: ReportRange) {
-  return fetchJSON<ProductSalesDto[]>(`/api/admin/reports/product-sales${buildQuery(range)}`, { headers: adminHeaders() });
+  return fetchJSON<ProductSalesDto[]>(`/api/admin/reports/product-sales${buildQuery(range)}`);
 }
 
 export async function getTablePerformance(range: ReportRange) {
-  return fetchJSON<TablePerformanceDto[]>(`/api/admin/reports/table-performance${buildQuery(range)}`, { headers: adminHeaders() });
+  return fetchJSON<TablePerformanceDto[]>(`/api/admin/reports/table-performance${buildQuery(range)}`);
 }
 
 export async function getPaymentMethods(range: ReportRange) {
-  return fetchJSON<PaymentMethodDto[]>(`/api/admin/reports/payment-methods${buildQuery(range)}`, { headers: adminHeaders() });
+  return fetchJSON<PaymentMethodDto[]>(`/api/admin/reports/payment-methods${buildQuery(range)}`);
 }

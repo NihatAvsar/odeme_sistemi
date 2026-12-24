@@ -1,43 +1,136 @@
-// src/routes/payments/PaymentSuccessPage.tsx
+import { useEffect, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
+import { getPaymentStatus, type PaymentReceipt } from '../../api/payments';
+import { formatMoney } from '../../functions/currency';
+import { forgetAttempt, readAttempt, receiptReturn, receiptStage } from '../../functions/checkout';
 
+const copy = {
+  checking: ['Ödeme kontrol ediliyor', 'Restoranın ödeme kaydı okunuyor.'],
+  success: ['Ödeme alındı', 'Aşağıdaki tutar restoranın ödeme kaydında doğrulandı.'],
+  pending: [
+    'Ödeme henüz sonuçlanmadı',
+    'Aynı tutarı tekrar ödemeyin. Bu ekranı yenilemek yeni bir tahsilat başlatmaz.',
+  ],
+  failed: [
+    'Ödeme tamamlanmadı',
+    'Bu deneme için adisyondan bir tutar düşülmedi. Güncel bakiye için masaya dönebilirsiniz.',
+  ],
+  refunded: ['Ödeme iade edildi', 'Restoran kaydı bu ödemenin iade edildiğini gösteriyor.'],
+  unverified: [
+    'Ödeme doğrulanamadı',
+    'Bu sayfa tek başına ödeme belgesi değildir. Ödemeyi başlattığınız tarayıcıda açın veya yeniden ödeme yapmadan kasadan kontrol edin.',
+  ],
+} as const;
 export function PaymentSuccessPage() {
-  const location = useLocation();
-  const queryTableId = new URLSearchParams(location.search).get('tableId') ?? undefined;
-  const tableId = (location.state as { tableId?: string } | null)?.tableId ?? queryTableId;
-
+  const { search } = useLocation();
+  const raw = new URLSearchParams(search).get('paymentId') ?? '';
+  const id = /^[a-zA-Z0-9_-]{1,128}$/.test(raw) ? raw : '';
+  const [serial, setSerial] = useState(0);
+  const [loaded, setLoaded] = useState<{ id: string; serial: number; receipt?: PaymentReceipt } | null>(null);
+  const back = id ? receiptReturn(id) : null;
+  useEffect(() => {
+    if (!id) return;
+    let live = true,
+      timer: number | undefined,
+      tries = 0;
+    const load = async () => {
+      try {
+        const r = await getPaymentStatus(id);
+        if (!live) return;
+        if (
+          r.id !== id ||
+          r.currency !== 'TRY' ||
+          ![r.amount, r.tipAmount].every((n) => n != null && Number.isFinite(Number(n)) && Number(n) >= 0)
+        )
+          throw new Error();
+        setLoaded({ id, serial, receipt: r });
+        const stage = receiptStage(r.status);
+        if (stage === 'pending' && ++tries < 12) timer = window.setTimeout(() => void load(), 2500);
+        if (['success', 'failed', 'refunded'].includes(stage)) {
+          const ret = receiptReturn(id),
+            attempt = ret ? readAttempt(ret.orderId) : null;
+          if (attempt?.paymentId === id) forgetAttempt(attempt);
+        }
+      } catch {
+        if (live) setLoaded({ id, serial });
+      }
+    };
+    void load();
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [id, serial]);
+  const matching = Boolean(id && loaded?.id === id && loaded.serial === serial);
+  const receipt = matching ? loaded?.receipt : undefined;
+  const stage = !id ? 'unverified' : matching ? receiptStage(receipt?.status) : 'checking';
+  const activeAttempt = back ? readAttempt(back.orderId) : null;
+  const [title, body] = copy[stage];
+  const demo = receipt?.isTest || receipt?.provider?.startsWith('mock-');
   return (
-    <main className="mx-auto flex min-h-full max-w-2xl items-center p-3 md:p-8">
-      <section className="w-full overflow-hidden rounded-[2rem] bg-white text-center shadow-sm ring-1 ring-slate-200">
-        <div className="bg-gradient-to-br from-emerald-500 to-slate-950 px-6 py-10 text-white">
-        <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-full bg-white/15 text-3xl ring-1 ring-white/25">
-          ✓
-        </div>
-        <h1 className="mt-5 text-3xl font-semibold">Ödeme Başarılı</h1>
-        <p className="mx-auto mt-2 max-w-sm text-sm text-white/75">
-          Ödemeniz alındı. Masa hesabı ve restoran ekranları güncellendi.
-        </p>
-        </div>
-
-        <div className="p-5 md:p-6">
-        <div className="rounded-3xl bg-slate-50 px-4 py-3 text-sm text-slate-600">
-          Masa tamamen ödendiyse kısa süre içinde temizleniyor durumuna geçer ve sonra boşa çıkar.
-        </div>
-
-        <div className="mt-5 flex flex-col gap-3 sm:flex-row">
+    <main className="mx-auto max-w-lg px-4 py-12">
+      <section
+        aria-live="polite"
+        className="overflow-hidden rounded-[2rem] border border-slate-200 bg-white shadow-sm"
+      >
+        <header
+          className={
+            'px-6 py-8 ' + (stage === 'success' ? 'bg-emerald-950 text-white' : 'bg-slate-900 text-white')
+          }
+        >
+          <p className="text-xs uppercase tracking-[.16em] text-white/70">Masa hesabı / İşlem durumu</p>
+          <h1 className="mt-3 text-3xl font-semibold">
+            {demo && stage === 'success' ? 'Deneme ödemesi tamamlandı' : title}
+          </h1>
+          <p className="mt-3 text-sm text-white/80">
+            {demo && stage === 'success' ? 'Bu bir test işlemidir; karttan para çekilmedi.' : body}
+          </p>
+        </header>
+        <div className="space-y-4 p-6">
+          {receipt && (
+            <dl className="space-y-2 rounded-xl bg-slate-50 p-4 text-sm">
+              <div className="flex justify-between">
+                <dt>Adisyon payı</dt>
+                <dd>{formatMoney(Number(receipt.amount))}</dd>
+              </div>
+              <div className="flex justify-between">
+                <dt>Bahşiş</dt>
+                <dd>{formatMoney(Number(receipt.tipAmount))}</dd>
+              </div>
+              <div className="flex justify-between border-t pt-2 font-semibold">
+                <dt>İşlem tutarı</dt>
+                <dd>{formatMoney(Number(receipt.amount) + Number(receipt.tipAmount))}</dd>
+              </div>
+            </dl>
+          )}
+          {stage === 'pending' && activeAttempt?.paymentId === id && (
+            <Link
+              to="/checkout"
+              state={{
+                orderId: activeAttempt.input.orderId,
+                tableId: activeAttempt.tableToken,
+                splitType: activeAttempt.input.type,
+              }}
+              className="block rounded-xl border p-3 text-center font-semibold"
+            >
+              Aynı ödeme işlemine dön
+            </Link>
+          )}
+          {id && (stage === 'pending' || stage === 'unverified') && (
+            <button
+              type="button"
+              onClick={() => setSerial((n) => n + 1)}
+              className="w-full rounded-xl border p-3 font-semibold"
+            >
+              Durumu yeniden kontrol et
+            </button>
+          )}
           <Link
-            to={tableId ? `/table/${tableId}` : '/'}
-            className="flex-1 rounded-2xl bg-black px-4 py-3 text-sm font-semibold text-white"
+            to={back ? '/table/' + encodeURIComponent(back.tableToken) : '/'}
+            className="block rounded-xl bg-slate-950 p-3 text-center font-semibold text-white"
           >
-            Masaya Dön
+            {back ? 'Masaya dön' : 'Başlangıca dön'}
           </Link>
-          <Link
-            to={tableId ? `/menu/${tableId}` : '/'}
-            className="flex-1 rounded-2xl border border-slate-300 px-4 py-3 text-sm font-semibold text-slate-800"
-          >
-            Menüye Dön
-          </Link>
-        </div>
         </div>
       </section>
     </main>

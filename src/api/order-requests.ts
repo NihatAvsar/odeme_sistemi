@@ -1,14 +1,18 @@
 import { fetchJSON } from './client';
-import { getAdminSecret } from './admin-auth';
 
 export type RequestedItemDto = {
   menuItemId: string;
   quantity: number;
   optionIds?: string[];
+  label?: string;
+  unitPriceMinor?: number;
+  basketDiscountMinor?: number;
 };
 
 export type OrderRequestDto = {
   id: string;
+  tableSessionId: string;
+  couponCode?: string | null;
   status: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED' | 'CANCELLED';
   requestedBy?: string | null;
   note?: string | null;
@@ -19,6 +23,8 @@ export type OrderRequestDto = {
 
 export async function createOrderRequest(input: {
   tableId: string;
+  requestKey?: string;
+  recoverable?: true;
   requestedBy?: string;
   note?: string;
   couponCode?: string;
@@ -30,16 +36,19 @@ export async function createOrderRequest(input: {
   });
 }
 
-export async function getPendingOrderRequests() {
-  return fetchJSON<OrderRequestDto[]>('/api/order-requests?status=PENDING_APPROVAL', {
-    headers: { 'x-admin-secret': getAdminSecret() },
+export async function getGuestOrderStatus(requestKey: string) {
+  return fetchJSON<Pick<OrderRequestDto, 'id' | 'tableSessionId' | 'status'>>('/api/order-requests/status', {
+    headers: { 'X-Order-Request-Key': requestKey },
   });
+}
+
+export async function getPendingOrderRequests() {
+  return fetchJSON<OrderRequestDto[]>('/api/order-requests?status=PENDING_APPROVAL');
 }
 
 export async function approveOrderRequest(id: string, adminName = 'Admin') {
   return fetchJSON(`/api/order-requests/${id}/approve`, {
     method: 'POST',
-    headers: { 'x-admin-secret': getAdminSecret() },
     body: JSON.stringify({ adminName }),
   });
 }
@@ -47,7 +56,6 @@ export async function approveOrderRequest(id: string, adminName = 'Admin') {
 export async function rejectOrderRequest(id: string, adminName = 'Admin', reason = 'Rejected') {
   return fetchJSON(`/api/order-requests/${id}/reject`, {
     method: 'POST',
-    headers: { 'x-admin-secret': getAdminSecret() },
     body: JSON.stringify({ adminName, reason }),
   });
 }

@@ -1,0 +1,68 @@
+name: Application verification
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            server/package-lock.json
+      - run: npm ci && npm --prefix server ci
+      - name: Generate client without connecting to a database
+        env:
+          DATABASE_URL: mysql://placeholder@127.0.0.1:1/generate_only
+        run: npm --prefix server run prisma:generate
+      - run: npm test && npm --prefix server run build && npm run build && npm run docs:gallery
+  scenarios:
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - task: backend
+            database: odeme_team_test
+          - task: browser
+            database: odeme_e2e_test
+    services:
+      db:
+        image: mariadb:11.8
+        env:
+          # Values exist solely in this job's ephemeral service container.
+          MARIADB_RANDOM_ROOT_PASSWORD: '1'
+          MARIADB_DATABASE: ${{ matrix.database }}
+          MARIADB_USER: fixture
+          MARIADB_PASSWORD: ci-disposable-fixture
+        ports: [3306/tcp]
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s --health-timeout=5s --health-retries=24
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            server/package-lock.json
+      - run: npm ci && npm --prefix server ci
+      - if: matrix.task == 'backend'
+        env:
+          INTEGRATION_DATABASE_URL: mysql://fixture:ci-disposable-fixture@127.0.0.1:${{ job.services.db.ports[3306] }}/odeme_team_test
+        run: npm run verify:integration
+      - if: matrix.task == 'browser'
+        run: npx --no-install playwright install --with-deps chromium
+      - if: matrix.task == 'browser'
+        env:
+          E2E_DATABASE_URL: mysql://fixture:ci-disposable-fixture@127.0.0.1:${{ job.services.db.ports[3306] }}/odeme_e2e_test
+          E2E_SCREENSHOTS: '1'
+        run: npm run verify:browser && npm run docs:gallery -- --collect

@@ -1,482 +1,401 @@
-import { Prisma } from '@prisma/client';
-import { randomUUID } from 'node:crypto';
+import type { Payment, PrismaClient } from '@prisma/client';
 import { prisma } from '../lib/prisma.js';
-import { MockPaymentProvider } from '../providers/mock-payment-provider.js';
-import { IyzicoPaymentProvider } from '../providers/iyzico-payment-provider.js';
-import type { PaymentConfirmInput, PaymentInitiateInput } from '../types/payment.js';
-import { realtimeGateway } from '../lib/realtime.js';
-import { scheduleTableCleanup } from './table-release.service.js';
-import { writeAuditLog } from '../lib/audit.js';
-import { incrementMetric } from '../lib/metrics.js';
+import { isReady, claimDispatch, dispatchUnknown } from './payment-dispatch.js';
+import { checkoutMetadata, advanceCheckoutMetadata, ownsGuestReceipt } from './payment-receipt-owner.js';
 import { env } from '../config/env.js';
+import { fromMinor, toMinor } from '../lib/money.js';
+import { incrementMetric } from '../lib/metrics.js';
+import { MockPaymentProvider } from '../providers/mock-payment-provider.js';
+import { IyzicoPaymentProvider, canInitializeIyzicoSandbox } from '../providers/iyzico-payment-provider.js';
+import {
+  ProviderInitializationDeclined,
+  type PaymentProvider,
+  type ProviderConfirmation,
+} from '../providers/payment-provider.interface.js';
+import type { PaymentInitiateInput, PaymentConfirmInput, PaymentProviderIntent } from '../types/payment.js';
+import {
+  PaymentError,
+  normalizeRequest,
+  normalizeRegisterAmounts,
+  requireOpenBill,
+  type RegisterAmounts,
+  paymentFingerprint,
+  registerFingerprint,
+  quoteBill,
+  requireAcceptedQuote,
+  needsReview,
+  type QuoteInput,
+} from './payment-domain.js';
+import {
+  activeHolds,
+  audit,
+  charge,
+  checkout,
+  errorCode,
+  lockOrder,
+  outcome,
+  publish,
+  receipt,
+  settle,
+  type AuditContext,
+} from './payment-repository.js';
 
-type SelectedItem = {
-  id: string;
-  quantity: number;
+export type GuestPaymentContext = AuditContext & { guestSessionId: string };
+export type RegisterSettlement = RegisterAmounts & {
+  restaurantId: string;
+  actorId: string;
+  tableId: string;
+  orderId: string;
+  method: 'CASH' | 'TERMINAL';
+  idempotencyKey: string;
 };
-
-type AuditContext = {
-  actorId?: string | null;
-  ip?: string | null;
-  userAgent?: string | null;
-};
-
-function buildOrderItemKey(item: {
-  menuItemId: string | null;
-  unitPriceSnapshot: { toString(): string } | string | number;
-  notes: string | null;
-}) {
-  return [item.menuItemId ?? 'none', String(item.unitPriceSnapshot), item.notes ?? ''].join('|');
-}
-
-function normalizeSelectedItems(metadata: unknown): SelectedItem[] {
-  if (!metadata || typeof metadata !== 'object') return [];
-
-  const maybeItems = (metadata as { selectedItems?: unknown }).selectedItems;
-  if (!Array.isArray(maybeItems)) return [];
-
-  return maybeItems
-    .map((item) => {
-      if (!item || typeof item !== 'object') return null;
-      const id = (item as { id?: unknown }).id;
-      const quantity = (item as { quantity?: unknown }).quantity;
-      if (typeof id !== 'string' || typeof quantity !== 'number') return null;
-      if (!Number.isFinite(quantity) || quantity <= 0) return null;
-      return { id, quantity } satisfies SelectedItem;
-    })
-    .filter((item): item is SelectedItem => item !== null);
-}
-
-const providers = {
-  'mock-stripe': new MockPaymentProvider(),
-  'mock-iyzico': new MockPaymentProvider(),
-  iyzico: new IyzicoPaymentProvider(),
-} as const;
-
-type ProviderName = keyof typeof providers;
-
-function resolveProviderName(provider?: string): ProviderName {
-  const selected = provider ?? env.paymentProvider;
-  if (!(selected in providers)) return env.isProduction ? 'iyzico' : 'mock-stripe';
-  if (env.isProduction && selected !== 'iyzico') return 'iyzico';
-  return selected as ProviderName;
-}
+const keyConflict = () =>
+  new PaymentError('IDEMPOTENCY_KEY_CONFLICT', 'Bu işlem anahtarı başka bir ödeme isteğine ait.');
+const refConflict = () =>
+  new PaymentError('PAYMENT_REFERENCE_MISMATCH', 'Ödeme sağlayıcı kaydı doğrulanamadı.');
+const missing = () => new PaymentError('PAYMENT_NOT_FOUND', 'Ödeme bulunamadı.', 404);
 
 export class PaymentService {
-  private async finalizeSuccessfulPayment(paymentId: string, providerRef?: string, auditContext?: AuditContext) {
-    const payment = await prisma.payment.findUnique({
-      where: { id: paymentId },
-      include: {
-        order: {
-          include: {
-            session: {
-              include: { table: true },
-            },
-          },
-        },
-      },
-    });
-
-    if (!payment) {
-      throw new Error('Payment not found');
-    }
-
-    if (payment.status === 'SUCCESS' && payment.processedAt) {
-      return payment;
-    }
-
-    const updatedPayment = await prisma.$transaction(async (tx) => {
-      const paymentAmount = Number(payment.amount);
-      const remainingAfter = Number(payment.order.remaining) - paymentAmount;
-      const paidTotalAfter = Number(payment.order.paidTotal) + paymentAmount;
-
-      const selectedItems = normalizeSelectedItems(payment.metadata);
-
-      const paidPayment = await tx.payment.update({
-        where: { id: payment.id },
-        data: {
-          status: 'SUCCESS',
-          processedAt: new Date(),
-          providerRef: providerRef ?? payment.providerRef,
-        },
-      });
-
-      let allItemsPaid = false;
-
-      if (payment.type === 'ITEM_SPLIT' && selectedItems.length > 0) {
-        const orderItems = await tx.orderItem.findMany({
-          where: {
-            orderId: payment.orderId,
-          },
-          orderBy: { createdAt: 'asc' },
-        });
-
-        const orderItemsByGroup = new Map<string, typeof orderItems>();
-        for (const item of orderItems) {
-          const key = buildOrderItemKey(item);
-          const list = orderItemsByGroup.get(key) ?? [];
-          list.push(item);
-          orderItemsByGroup.set(key, list);
-        }
-
-        for (const selected of selectedItems) {
-          const group = orderItemsByGroup.get(selected.id) ?? [];
-          if (group.length === 0) continue;
-
-          let remainingToApply = selected.quantity;
-          const unitPrice = Number(group[0].unitPriceSnapshot);
-
-          for (const orderItem of group) {
-            if (remainingToApply <= 0) break;
-
-            const availableQty = Math.max(0, orderItem.quantity - orderItem.paidQuantity);
-            const applyQty = Math.min(remainingToApply, availableQty);
-            if (applyQty <= 0) continue;
-
-            const nextPaidQty = orderItem.paidQuantity + applyQty;
-            const nextStatus = nextPaidQty >= orderItem.quantity ? 'PAID' : 'PARTIALLY_PAID';
-
-            await tx.orderItem.update({
-              where: { id: orderItem.id },
-              data: {
-                paidQuantity: nextPaidQty,
-                status: nextStatus,
-                version: { increment: 1 },
-              },
-            });
-
-            await tx.paymentAllocation.create({
-              data: {
-                paymentId: payment.id,
-                orderItemId: orderItem.id,
-                quantity: applyQty,
-                amount: unitPrice * applyQty,
-              },
-            });
-
-            remainingToApply -= applyQty;
-          }
-        }
-
-        const unpaidItemCount = await tx.orderItem.count({
-          where: {
-            orderId: payment.orderId,
-            status: { in: ['OPEN', 'PARTIALLY_PAID'] },
-          },
-        });
-        allItemsPaid = unpaidItemCount === 0;
-      }
-
-      const orderClosed = remainingAfter <= 0 || allItemsPaid;
-      const closedAt = new Date();
-
-      await tx.order.update({
-        where: { id: payment.orderId },
-        data: {
-          paidTotal: orderClosed ? payment.order.total : paidTotalAfter,
-          remaining: orderClosed ? 0 : Math.max(0, remainingAfter),
-          status: orderClosed ? 'PAID' : 'PARTIALLY_PAID',
-          closedAt: orderClosed ? closedAt : payment.order.closedAt,
-          version: { increment: 1 },
-        },
-      });
-
-      if (orderClosed) {
-        await scheduleTableCleanup(payment.order.session.table.id, payment.order.sessionId, closedAt, tx);
-      }
-
-      return paidPayment;
-    });
-
-    realtimeGateway.emitToOrder(payment.orderId, 'order.updated', {
-      orderId: payment.orderId,
-      tableId: payment.order.session.table.id,
-    });
-
-    realtimeGateway.emitToTable(payment.order.session.table.id, 'payment.updated', {
-      tableId: payment.order.session.table.id,
-      paymentId: payment.id,
-      status: 'SUCCESS',
-    });
-
-    await writeAuditLog({
-      restaurantId: payment.order.restaurantId,
-      actorId: auditContext?.actorId,
-      action: 'payment.success',
-      entityType: 'Payment',
-      entityId: payment.id,
-      payload: {
-        orderId: payment.orderId,
-        tableId: payment.order.session.table.id,
-        amount: Number(payment.amount),
-        type: payment.type,
-        provider: payment.provider,
-        providerRef,
-      },
-      ip: auditContext?.ip,
-      userAgent: auditContext?.userAgent,
-    });
-    incrementMetric('payment_events_total', { status: 'success', provider: payment.provider, type: payment.type });
-
-    return updatedPayment;
+  constructor(
+    private readonly db: PrismaClient = prisma,
+    private readonly gateways: ReadonlyMap<string, PaymentProvider> = new Map<string, PaymentProvider>([
+      ['mock-stripe', new MockPaymentProvider('mock-stripe')],
+      ['mock-iyzico', new MockPaymentProvider('mock-iyzico')],
+      ['iyzico', new IyzicoPaymentProvider()],
+    ]),
+    private readonly onlineName: string = env.paymentProvider,
+  ) {}
+  private gateway(name: string) {
+    const provider = this.gateways.get(name);
+    if (!provider || provider.name !== name || (env.isProduction && name !== 'iyzico'))
+      throw new PaymentError('PAYMENT_PROVIDER_UNAVAILABLE', 'Ödeme sağlayıcısı kullanılamıyor.', 503);
+    return provider;
   }
-
-  async initiate(input: PaymentInitiateInput, auditContext?: AuditContext) {
-    const provider = providers[resolveProviderName()];
-
-    const order = await prisma.order.findUnique({
-      where: { id: input.orderId },
-      include: { items: true },
-    });
-
-    if (!order) {
-      throw new Error('Order not found');
+  private checkoutMode(): 'TEST' | 'LIVE' | 'DISABLED' {
+    try {
+      const gateway = this.gateway(this.onlineName);
+      if (gateway instanceof IyzicoPaymentProvider && !canInitializeIyzicoSandbox()) return 'DISABLED';
+      return gateway.isTest ? 'TEST' : 'LIVE';
+    } catch {
+      return 'DISABLED';
     }
-
-    const existingPayment = await prisma.payment.findUnique({
-      where: { idempotencyKey: input.idempotencyKey },
-    });
-
-    if (existingPayment) {
-      return {
-        payment: existingPayment,
-        intent: {
-          providerRef: existingPayment.providerRef ?? '',
-          status: existingPayment.status === 'SUCCESS' ? 'SUCCESS' : 'PENDING',
+  }
+  async quote(input: QuoteInput) {
+    const r = normalizeRequest(input);
+    return lockOrder(this.db, input.orderId, async (tx, o) => ({
+      ...quoteBill(o, await activeHolds(tx, o), r).quote,
+      checkoutMode: this.checkoutMode(),
+    }));
+  }
+  async initiate(input: PaymentInitiateInput, ctx: GuestPaymentContext) {
+    if (!ctx?.guestSessionId)
+      throw new PaymentError('GUEST_VISIT_REQUIRED', 'Masadaki QR kodunu yeniden okutun.', 401);
+    const r = normalizeRequest(input),
+      hash = paymentFingerprint(input.orderId, r);
+    const reserved = await lockOrder(this.db, input.orderId, async (tx, o) => {
+      const existing = await tx.payment.findUnique({ where: { idempotencyKey: input.idempotencyKey } });
+      if (existing) {
+        if (
+          !ownsGuestReceipt(existing, ctx.guestSessionId) ||
+          (input.checkoutMode !== undefined && input.checkoutMode !== (existing.isTest ? 'TEST' : 'LIVE'))
+        )
+          throw keyConflict();
+        if (
+          existing.idempotencyKey !== input.idempotencyKey ||
+          existing.orderId !== o.id ||
+          existing.requestHash !== hash
+        )
+          throw keyConflict();
+        return existing;
+      }
+      const mode = this.checkoutMode();
+      if (mode === 'DISABLED')
+        throw new PaymentError('PAYMENT_PROVIDER_UNAVAILABLE', 'Bu ortamda çevrim içi ödeme kapalı.', 503);
+      if (input.checkoutMode !== mode)
+        throw new PaymentError(
+          'PAYMENT_MODE_CHANGED',
+          'Ödeme ortamı değişti. Güncel durumu ve tutarı yeniden onaylayın.',
+        );
+      const gateway = this.gateway(this.onlineName);
+      const { quote, allocations } = quoteBill(o, await activeHolds(tx, o), r);
+      requireAcceptedQuote(r.requestedMinor, quote.amountMinor);
+      const payment = await tx.payment.create({
+        data: {
+          orderId: o.id,
+          type: input.type,
+          status: 'INITIATED',
+          metadata: checkoutMetadata('READY', ctx.guestSessionId),
+          amount: fromMinor(quote.amountMinor),
+          tipAmount: fromMinor(quote.tipMinor),
+          currency: quote.currency,
+          provider: gateway.name,
+          isTest: gateway.isTest,
+          requestHash: hash,
+          idempotencyKey: input.idempotencyKey,
+          payerName: r.payerName,
+          payerCount: r.payerCount,
+          ...(allocations.length
+            ? {
+                allocations: {
+                  create: allocations.map((a) => ({
+                    orderItemId: a.orderItemId,
+                    quantity: a.quantity,
+                    amount: fromMinor(a.amountMinor),
+                  })),
+                },
+              }
+            : {}),
         },
+      });
+      await audit(tx, o, payment, 'payment.reserved', ctx?.actorId);
+      return payment;
+    }).catch((e: unknown) => {
+      if (errorCode(e) === 'P2002') throw keyConflict();
+      throw e;
+    });
+    if (!isReady(reserved) || !input.checkoutMode) return checkout(reserved);
+    // Keep the provider and environment originally bound to this authorization, including on recovery.
+    if (reserved.provider !== this.onlineName || this.checkoutMode() === 'DISABLED')
+      throw new PaymentError(
+        'PAYMENT_PROVIDER_UNAVAILABLE',
+        'Bu sağlayıcıyla yeni ödeme başlatma kapalı.',
+        503,
+      );
+    const gateway = this.gateway(reserved.provider);
+    if (gateway.isTest !== reserved.isTest) return needsReview();
+    const claim = await claimDispatch(this.db, reserved, ctx?.actorId);
+    const original = claim.payment;
+    if (!claim.ownsSend) return checkout(original);
+    let intent: PaymentProviderIntent;
+    try {
+      intent = await gateway.createPaymentIntent(charge(original));
+    } catch (e) {
+      if (e instanceof ProviderInitializationDeclined) {
+        return checkout(
+          await lockOrder(this.db, original.orderId, async (tx, o) => {
+            const p = await tx.payment.findUniqueOrThrow({ where: { id: original.id } });
+            if (p.status !== 'INITIATED' || p.providerRef !== null) return p;
+            const failed = await tx.payment.update({
+              where: { id: p.id },
+              data: {
+                status: 'FAILED',
+                failedAt: new Date(),
+                metadata: advanceCheckoutMetadata('DECLINED', p),
+              },
+            });
+            await audit(tx, o, failed, 'payment.initialization_declined', ctx?.actorId);
+            return failed;
+          }),
+        );
+      }
+      // The provider may already have created a chargeable checkout. Do NOT repeat initialize.
+      incrementMetric('payment_events_total', {
+        status: 'initialization_unknown',
+        provider: original.provider,
+      });
+      return checkout(await dispatchUnknown(this.db, original, ctx?.actorId));
+    }
+    if (!intent.providerRef || intent.status !== 'PENDING')
+      return checkout(await dispatchUnknown(this.db, original, ctx?.actorId));
+    try {
+      const p = await lockOrder(this.db, original.orderId, async (tx, o) => {
+        const p = await tx.payment.findUniqueOrThrow({ where: { id: original.id } });
+        if (p.status !== 'INITIATED' || p.providerRef !== null) return p;
+        const bound = await tx.payment.update({
+          where: { id: p.id },
+          data: {
+            providerRef: intent.providerRef,
+            redirectUrl: intent.redirectUrl ?? null,
+            status: 'PENDING',
+            metadata: advanceCheckoutMetadata('BOUND', p),
+          },
+        });
+        await audit(tx, o, bound, 'payment.provider_bound', ctx?.actorId);
+        return bound;
+      });
+      return checkout(p);
+    } catch (e) {
+      // Token collision: never redirect either diner to an unbound form.
+      if (errorCode(e) === 'P2002') return checkout(await dispatchUnknown(this.db, original, ctx?.actorId));
+      throw e;
+    }
+  }
+  async status(paymentId: string, guestSessionId: string) {
+    const p = await this.db.payment.findUnique({ where: { id: paymentId } });
+    if (!p || !ownsGuestReceipt(p, guestSessionId)) throw missing();
+    return receipt(p);
+  }
+  async confirm(input: PaymentConfirmInput, ctx: GuestPaymentContext) {
+    const p = await this.db.payment.findUnique({ where: { id: input.paymentId } });
+    if (!p || !ownsGuestReceipt(p, ctx?.guestSessionId)) throw missing();
+    if (input.providerRef !== undefined && p.providerRef !== input.providerRef) throw refConflict();
+    return receipt(await this.verify(p, ctx));
+  }
+  async confirmProviderCallback(name: 'iyzico', providerRef: string, ctx?: AuditContext) {
+    const p = await this.db.payment.findUnique({
+      where: { provider_providerRef: { provider: name, providerRef } },
+      include: { order: { select: { session: { select: { tableId: true } } } } },
+    });
+    if (!p || p.providerRef !== providerRef || p.provider !== name) throw missing();
+    try {
+      return { payment: receipt(await this.verify(p, ctx)), tableId: p.order.session.tableId };
+    } catch (e) {
+      // The browser's return is only navigation. It may still reach the neutral guest-scoped
+      // receipt after a transient lookup failure; no redirect or callback asserts payment success.
+      if (!(e instanceof PaymentError) || e.code !== 'PAYMENT_PROVIDER_UNCERTAIN') throw e;
+      return {
+        payment: receipt(await this.db.payment.findUniqueOrThrow({ where: { id: p.id } })),
+        tableId: p.order.session.tableId,
       };
     }
-
-    const selectedItems = normalizeSelectedItems(input.metadata);
-    let computedAmount = Number(input.amount);
-
-    if (input.type === 'ITEM_SPLIT') {
-      if (selectedItems.length === 0) {
-        throw new Error('No selected items for ITEM_SPLIT payment');
-      }
-
-      const orderItems = await prisma.orderItem.findMany({
-        where: {
-          orderId: input.orderId,
-        },
-      });
-
-      const groupedOrderItems = new Map<string, typeof orderItems>();
-      for (const item of orderItems) {
-        const key = buildOrderItemKey(item);
-        const list = groupedOrderItems.get(key) ?? [];
-        list.push(item);
-        groupedOrderItems.set(key, list);
-      }
-
-      computedAmount = 0;
-      for (const selected of selectedItems) {
-        const group = groupedOrderItems.get(selected.id);
-        if (!group || group.length === 0) {
-          throw new Error('Selected item not found in order');
-        }
-
-        const availableQty = group.reduce((sum, item) => sum + Math.max(0, item.quantity - item.paidQuantity), 0);
-        if (selected.quantity > availableQty) {
-          throw new Error('Selected quantity exceeds available quantity');
-        }
-
-        const unitPrice = Number(group[0].unitPriceSnapshot);
-        computedAmount += unitPrice * selected.quantity;
-      }
-    }
-
-    if (computedAmount <= 0) {
-      throw new Error('Payment amount must be greater than zero');
-    }
-
-    if (input.type === 'ITEM_SPLIT') {
-      const itemRemainingAmount = order.items.reduce((sum, item) => {
-        const availableQty = Math.max(0, item.quantity - item.paidQuantity);
-        return sum + Number(item.unitPriceSnapshot) * availableQty;
-      }, 0);
-
-      if (computedAmount > itemRemainingAmount) {
-        throw new Error('Payment amount exceeds remaining item balance');
-      }
-    } else if (computedAmount > Number(order.remaining)) {
-      throw new Error('Payment amount exceeds remaining balance');
-    }
-
-    const intent = await provider.createPaymentIntent(input);
-
-    const payment = await prisma.payment.create({
-      data: {
-        orderId: input.orderId,
-        type: input.type,
-        status: 'PENDING',
-        amount: computedAmount,
-        tipAmount: input.tipAmount ?? 0,
-        provider: provider.name,
-        providerRef: intent.providerRef,
-        idempotencyKey: input.idempotencyKey,
-        payerName: input.payerName,
-        payerCount: input.payerCount,
-        metadata: (input.metadata ?? {}) as Prisma.InputJsonValue,
-      },
-    });
-
-    await writeAuditLog({
-      restaurantId: order.restaurantId,
-      actorId: auditContext?.actorId,
-      action: 'payment.initiate',
-      entityType: 'Payment',
-      entityId: payment.id,
-      payload: {
-        orderId: payment.orderId,
-        amount: Number(payment.amount),
-        type: payment.type,
-        provider: payment.provider,
-        status: payment.status,
-        payerCount: payment.payerCount,
-        metadata: payment.metadata,
-      },
-      ip: auditContext?.ip,
-      userAgent: auditContext?.userAgent,
-    });
-
-    return { payment, intent };
   }
-
-  async confirm(input: PaymentConfirmInput, auditContext?: AuditContext) {
-    const payment = await prisma.payment.findUnique({
-      where: { id: input.paymentId },
-      select: { id: true, status: true, provider: true, providerRef: true, order: { select: { restaurantId: true } } },
+  /** Staff can retrieve an existing, tenant-bound sandbox checkout, never create or
+   * manually mark one successful. A token supplied by the request is not accepted. */
+  async recheckPendingForStaff(restaurantId: string, paymentId: string, ctx?: AuditContext) {
+    const p = await this.db.payment.findFirst({
+      where: { id: paymentId, order: { restaurantId, session: { restaurantId, table: { restaurantId } } } },
     });
-
-    if (!payment) {
-      throw new Error('Payment not found');
+    if (!p) throw missing();
+    if (
+      p.status !== 'PENDING' ||
+      this.onlineName !== 'iyzico' ||
+      p.provider !== 'iyzico' ||
+      p.isTest !== true ||
+      !p.requestHash ||
+      !p.providerRef ||
+      !/^[A-Za-z0-9_-]{8,191}$/.test(p.providerRef)
+    ) {
+      throw new PaymentError(
+        'PAYMENT_NOT_RECHECKABLE',
+        'Bu kayıtta sağlayıcıdan doğrulanabilecek bekleyen bir ödeme yok.',
+      );
     }
-
-    if (payment.status === 'SUCCESS') {
-      return this.finalizeSuccessfulPayment(input.paymentId, input.providerRef ?? payment.providerRef ?? undefined, auditContext);
-    }
-
-    const provider = providers[resolveProviderName(payment.provider)];
-    const providerRef = input.providerRef ?? payment.providerRef;
-
-    if (!providerRef) {
-      throw new Error('Provider reference missing');
-    }
-
-    const result = await provider.confirmPayment(providerRef);
-
-    if (result.status !== 'SUCCESS') {
-      const failedPayment = await prisma.payment.update({
-        where: { id: payment.id },
-        data: { status: 'FAILED', failedAt: new Date() },
-      });
-
-      await writeAuditLog({
-        restaurantId: payment.order.restaurantId,
-        action: 'payment.failed',
-        entityType: 'Payment',
-        entityId: payment.id,
-        payload: { provider: payment.provider, providerRef },
-        ip: auditContext?.ip,
-        userAgent: auditContext?.userAgent,
-      });
-      incrementMetric('payment_events_total', { status: 'failed', provider: payment.provider });
-
-      return failedPayment;
-    }
-
-    return this.finalizeSuccessfulPayment(input.paymentId, result.providerRef, auditContext);
+    const result = await this.verify(p, ctx);
+    return { id: result.id, status: result.status };
   }
-
-  async confirmProviderCallback(providerName: ProviderName, providerRef: string, auditContext?: AuditContext) {
-    const payment = await prisma.payment.findFirst({
-      where: {
-        provider: providerName,
-        providerRef,
-      },
-      include: {
-        order: {
-          include: {
-            session: {
-              include: { table: true },
-            },
-          },
-        },
-      },
-    });
-
-    if (!payment) {
-      throw new Error('Payment not found');
-    }
-
-    const provider = providers[providerName];
-    const result = await provider.confirmPayment(providerRef);
-    if (result.status !== 'SUCCESS') {
-      await prisma.payment.update({
-        where: { id: payment.id },
-        data: { status: 'FAILED', failedAt: new Date() },
+  private async verify(p: Payment, ctx?: AuditContext): Promise<Payment> {
+    if (p.status !== 'PENDING') return p; // Includes INITIATED, before its provider token was bound.
+    if (!p.requestHash || !p.providerRef) return needsReview();
+    let verified: ProviderConfirmation;
+    try {
+      verified = await this.gateway(p.provider).confirmPayment({
+        ...charge(p),
+        providerRef: p.providerRef,
       });
-      incrementMetric('payment_events_total', { status: 'failed', provider: providerName });
-      throw new Error('Payment failed');
+    } catch {
+      // A lookup failure, mismatched proof, or transport error is not a terminal decline.
+      incrementMetric('payment_events_total', { provider: p.provider, status: 'verification_unknown' });
+      const current = await this.db.payment.findUniqueOrThrow({ where: { id: p.id } });
+      if (current.status !== 'PENDING') return current; // Another verified callback may have posted meanwhile.
+      throw new PaymentError(
+        'PAYMENT_PROVIDER_UNCERTAIN',
+        'Sağlayıcıdan doğrulama alınamadı. Yeni ödeme yapmayın; mevcut kaydı kontrol edin.',
+        503,
+      );
     }
-
-    const finalized = await this.finalizeSuccessfulPayment(payment.id, result.providerRef, auditContext);
-    return {
-      payment: finalized,
-      tableId: payment.order.session.table.id,
-    };
+    if (verified.providerRef !== p.providerRef) throw refConflict();
+    if (verified.status === 'PENDING') return this.db.payment.findUniqueOrThrow({ where: { id: p.id } });
+    const result = await lockOrder(this.db, p.orderId, async (tx, o) => {
+      const current = await tx.payment.findUniqueOrThrow({ where: { id: p.id } });
+      if (current.status !== 'PENDING') return outcome(o, current);
+      if (
+        current.providerRef !== verified.providerRef ||
+        current.provider !== p.provider ||
+        current.currency !== p.currency ||
+        current.requestHash !== p.requestHash ||
+        toMinor(current.amount) !== toMinor(p.amount) ||
+        toMinor(current.tipAmount) !== toMinor(p.tipAmount)
+      )
+        throw refConflict();
+      if (verified.status === 'FAILED') {
+        const failed = await tx.payment.update({
+          where: { id: p.id },
+          data: { status: 'FAILED', failedAt: new Date(), redirectUrl: null },
+        });
+        await audit(tx, o, failed, 'payment.failed', ctx?.actorId);
+        return outcome(o, failed, true);
+      }
+      if (verified.status !== 'SUCCESS' || !verified.providerPaymentId || !verified.providerTransactionId)
+        throw refConflict();
+      return settle(
+        tx,
+        o,
+        current,
+        {
+          providerPaymentId: verified.providerPaymentId,
+          providerTransactionId: verified.providerTransactionId,
+        },
+        ctx?.actorId,
+      );
+    }).catch((e: unknown) => {
+      if (errorCode(e) === 'P2002') throw refConflict();
+      throw e;
+    });
+    publish(result);
+    return result.payment;
   }
-
-  async cashSettleTable(tableId: string, adminName = 'Kasada Ödendi', auditContext?: AuditContext) {
-    const order = await prisma.order.findFirst({
-      where: {
-        session: {
-          tableId,
+  async cashSettleTable(input: RegisterSettlement, _ctx?: AuditContext) {
+    const provider =
+      input.method === 'CASH' ? 'register-cash' : input.method === 'TERMINAL' ? 'register-terminal' : null;
+    if (!provider) throw new PaymentError('INVALID_REGISTER_SETTLEMENT', 'Tahsilat yöntemi geçersiz.', 400);
+    const { principal, tip, full } = normalizeRegisterAmounts(input);
+    const hash = registerFingerprint(input);
+    const result = await lockOrder(this.db, input.orderId, async (tx, o) => {
+      if (o.restaurantId !== input.restaurantId || o.session.tableId !== input.tableId)
+        throw new PaymentError('ORDER_NOT_FOUND', 'Masa ve adisyon eşleşmedi.', 404);
+      const existing = await tx.payment.findUnique({ where: { idempotencyKey: input.idempotencyKey } });
+      if (existing) {
+        if (
+          existing.idempotencyKey !== input.idempotencyKey ||
+          existing.orderId !== o.id ||
+          existing.provider !== provider ||
+          existing.requestHash !== hash ||
+          existing.status !== 'SUCCESS' ||
+          !existing.processedAt ||
+          existing.currency !== 'TRY' ||
+          existing.isTest !== false ||
+          toMinor(existing.amount) !== principal ||
+          toMinor(existing.tipAmount) !== tip
+        )
+          throw keyConflict();
+        return outcome(o, existing);
+      }
+      // Compare the bill as actually reviewed, even when applying *less* than the remaining amount.
+      // A second tab can never silently apply the same physical handover to a changed balance.
+      requireAcceptedQuote(input.expectedRemainingCents, requireOpenBill(o));
+      const type = full ? 'FULL_BILL' : 'AMOUNT_SPLIT';
+      const { quote } = quoteBill(
+        o,
+        await activeHolds(tx, o),
+        normalizeRequest({
+          type,
+          orderId: o.id,
+          amount: Number(fromMinor(principal)),
+          tipAmount: Number(fromMinor(tip)),
+        }),
+      );
+      requireAcceptedQuote(principal, quote.amountMinor);
+      const p = await tx.payment.create({
+        data: {
+          orderId: o.id,
+          type,
+          status: 'INITIATED',
+          amount: fromMinor(quote.amountMinor),
+          tipAmount: fromMinor(quote.tipMinor),
+          provider,
+          isTest: false,
+          currency: quote.currency,
+          idempotencyKey: input.idempotencyKey,
+          requestHash: hash,
         },
-        status: { in: ['OPEN', 'PARTIALLY_PAID'] },
-      },
-      include: {
-        session: {
-          include: {
-            table: true,
-          },
-        },
-      },
-      orderBy: { updatedAt: 'desc' },
+      });
+      return settle(tx, o, p, {}, input.actorId);
+    }).catch((e: unknown) => {
+      if (errorCode(e) === 'P2002') throw keyConflict();
+      throw e;
     });
-
-    if (!order) {
-      throw new Error('Open order not found');
-    }
-
-    const remainingAmount = Number(order.remaining);
-    if (remainingAmount <= 0) {
-      throw new Error('Order already settled');
-    }
-
-    const payment = await prisma.payment.create({
-      data: {
-        orderId: order.id,
-        type: 'FULL_BILL',
-        status: 'SUCCESS',
-        amount: remainingAmount,
-        tipAmount: 0,
-        provider: 'cash-register',
-        providerRef: `cash-${order.id}-${randomUUID()}`,
-        idempotencyKey: `cash-${order.id}-${randomUUID()}`,
-        payerName: adminName,
-        metadata: {
-          settledBy: 'cash-register',
-        } as Prisma.InputJsonValue,
-      },
-    });
-
-    return this.finalizeSuccessfulPayment(payment.id, payment.providerRef ?? undefined, {
-      ...auditContext,
-      actorId: auditContext?.actorId ?? adminName,
-    });
+    publish(result);
+    return receipt(result.payment);
   }
 }
-
 export const paymentService = new PaymentService();

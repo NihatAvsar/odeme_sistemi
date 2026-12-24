@@ -21,3 +21,7 @@ test('cleaning status is preserved', () => {
 test('reserved status is preserved', () => {
   assert.equal(getEffectiveTableStatus({ status: 'RESERVED', sessions: [{ orders: [], requests: [] }] }), 'RESERVED');
 });
+
+test('a pending payment with a balance keeps the table occupied',()=>{
+  assert.equal(getEffectiveTableStatus({status:'AVAILABLE',sessions:[{orders:[{status:'PENDING_PAYMENT',remaining:'10.00'}],requests:[]}]}),'OCCUPIED');
+});

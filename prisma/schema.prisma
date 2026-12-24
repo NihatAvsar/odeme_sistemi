@@ -112,6 +112,8 @@ model Restaurant {
   promotions     Promotion[]
   optionGroups   MenuOptionGroup[]
   tableActions   TableAction[]
+  staffAccounts  StaffAccount[]
+  closingChecks  DailyClosingCheck[]
 
   @@map("restaurants")
 }
@@ -152,6 +154,8 @@ model TableSession {
   orders     Order[]
   requests   OrderRequest[]
   actions    TableAction[]
+
+  guestSessions TableGuestSession[]
 
   @@index([restaurantId, tableId, status])
   @@map("table_sessions")
@@ -242,8 +246,8 @@ model RestaurantSettings {
   id                  String   @id @default(cuid())
   restaurantId        String   @unique
   serviceFeeType      FeeType  @default(PERCENT)
-  serviceFeeValue     Decimal  @default(8) @db.Decimal(10, 2)
-  isServiceFeeEnabled Boolean  @default(true)
+  serviceFeeValue     Decimal  @default(0) @db.Decimal(10, 2)
+  isServiceFeeEnabled Boolean  @default(false)
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
 
@@ -386,7 +390,13 @@ model Payment {
   tipAmount      Decimal       @default(0) @db.Decimal(10, 2)
   currency       String        @default("TRY")
   provider       String
-  providerRef    String?
+  providerRef           String?
+  // NULL for historical payments whose provider data or test status was not verified.
+  providerPaymentId     String?
+  providerTransactionId String?
+  requestHash           String? @db.Char(64)
+  redirectUrl           String? @db.Text
+  isTest                Boolean?
   idempotencyKey String        @unique
   payerName      String?
   payerCount     Int?
@@ -401,7 +411,11 @@ model Payment {
   tip         Tip?
 
   @@index([orderId, status])
-  @@index([provider, providerRef])
+  @@index([status, createdAt])
+  @@index([status, processedAt])
+  @@unique([provider, providerRef])
+  @@unique([provider, providerPaymentId])
+  @@unique([provider, providerTransactionId])
   @@map("payments")
 }
 
@@ -446,4 +460,72 @@ model AuditLog {
   @@index([restaurantId, createdAt])
   @@index([entityType, entityId])
   @@map("audit_logs")
+}
+
+// Credential hashes, never raw passwords/session cookies, are stored in these tables.
+enum StaffRole {
+  OWNER
+  CASHIER
+  WAITER
+  KITCHEN
+}
+
+model StaffAccount {
+  id           String         @id @default(cuid())
+  restaurantId String
+  username     String
+  displayName  String
+  passwordHash String         @db.VarChar(255)
+  role         StaffRole
+  isActive     Boolean        @default(true)
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+  restaurant   Restaurant     @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  sessions     StaffSession[]
+
+  @@unique([restaurantId, username])
+  @@map("staff_accounts")
+}
+
+model StaffSession {
+  id        String       @id @default(cuid())
+  staffId   String
+  tokenHash String       @unique @db.Char(64)
+  expiresAt DateTime
+  createdAt DateTime     @default(now())
+  staff     StaffAccount @relation(fields: [staffId], references: [id], onDelete: Cascade)
+
+  @@index([staffId])
+  @@index([expiresAt])
+  @@map("staff_sessions")
+}
+
+model TableGuestSession {
+  id             String       @id @default(cuid())
+  tableSessionId String
+  tokenHash      String       @unique @db.Char(64)
+  expiresAt      DateTime
+  createdAt      DateTime     @default(now())
+  tableSession   TableSession @relation(fields: [tableSessionId], references: [id], onDelete: Cascade)
+
+  @@index([tableSessionId])
+  @@index([expiresAt])
+  @@map("table_guest_sessions")
+}
+
+model DailyClosingCheck {
+  id             String     @id @default(cuid())
+  restaurantId   String
+  businessDay    String     @db.Char(10)
+  requestKey     String     @db.VarChar(72)
+  recordedById   String
+  recordedByName String     @db.VarChar(120)
+  observation    Json
+  snapshot       Json
+  createdAt      DateTime   @default(now())
+  restaurant     Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Restrict)
+
+  @@unique([restaurantId, requestKey])
+  @@index([restaurantId, businessDay, createdAt])
+  @@map("daily_closing_checks")
 }

@@ -1,96 +1,91 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createAuditLogger, sanitizeAuditPayload } from './audit.service.js';
-
-test('sanitizeAuditPayload removes sensitive fields recursively', () => {
-  const payload = sanitizeAuditPayload({
-    username: 'admin',
-    password: 'secret-password',
-    nested: {
-      accessToken: 'token-value',
-      cardNumber: '4111111111111111',
-      safe: 'value',
+test('operational audit projects state and count, not arbitrary strings, amounts or nested business snapshots', () => {
+  assert.deepEqual(
+    sanitizeAuditPayload({
+      type: 'SEND_NOTE',
+      count: 1,
+      note: 'secret in a note',
+      username: 'Fixture Person',
+      ip: '192.0.2.2',
+      amount: 101,
+      tipMinor: 270,
+      email: 'fixture@example.test',
+      safe: 'opaque-session',
+      before: { status: 'OPEN', safe: 'personal' },
+      after: { status: 'RESOLVED', name: 'sample', isActive: true },
+      new: { status: 'innocent-looking-secret', name: 'fixture@example.test' },
+      groupIds: ['secret'],
+    }),
+    {
+      type: 'SEND_NOTE',
+      count: 1,
+      before: { status: 'OPEN' },
+      after: { status: 'RESOLVED', isActive: true },
     },
-    items: [
-      {
-        name: 'line',
-        cvv: '123',
-      },
-    ],
-  });
-
-  assert.deepEqual(payload, {
-    username: 'admin',
-    nested: {
-      safe: 'value',
-    },
-    items: [
-      {
-        name: 'line',
-      },
-    ],
-  });
+  );
+  assert.equal(
+    sanitizeAuditPayload({
+      status: 'ANONYMOUS_SECRET',
+      message: 'fixture@example.test',
+      fake: { isActive: 'bad' },
+    }),
+    undefined,
+  );
 });
-
-test('audit logger writes sanitized payload and request context', async () => {
-  let createdData: unknown;
-  const writeAuditLog = createAuditLogger({
+test('audit references are server fields, all free text and network details are ignored', async () => {
+  let saved: unknown;
+  const write = createAuditLogger({
     auditLog: {
       create: async ({ data }: { data: unknown }) => {
-        createdData = data;
+        saved = data;
       },
     },
   } as never);
-
-  await writeAuditLog({
+  const requestId = '00000000-0000-4000-8000-000000000001';
+  await write({
+    action: 'table_action.update',
+    entityType: 'TableAction',
     restaurantId: 'restaurant-1',
-    actorId: 'admin-1',
-    action: 'payment.initiate',
-    entityType: 'Payment',
-    entityId: 'payment-1',
-    ip: '127.0.0.1',
-    userAgent: 'node-test',
+    actorId: 'staff-1',
+    entityId: 'action-1',
+    requestId,
     payload: {
-      amount: 100,
-      paymentToken: 'hidden',
+      status: 'RESOLVED',
+      ip: '192.0.2.4',
+      userAgent: 'Fixture Agent',
+      orderId: 'opaque',
+      message: 'Text',
+      safe: 'detail@example.test',
     },
   });
-
-  assert.deepEqual(createdData, {
+  assert.deepEqual(saved, {
+    action: 'table_action.update',
+    entityType: 'TableAction',
     restaurantId: 'restaurant-1',
-    actorId: 'admin-1',
-    action: 'payment.initiate',
-    entityType: 'Payment',
-    entityId: 'payment-1',
-    payload: {
-      amount: 100,
-      ip: '127.0.0.1',
-      userAgent: 'node-test',
-    },
+    actorId: 'staff-1',
+    entityId: 'action-1',
+    payload: { status: 'RESOLVED', requestId },
   });
 });
-
-test('audit logger does not throw when persistence fails', async () => {
-  const originalConsoleError = console.error;
-  console.error = () => undefined;
-
+test('operational audit failures do not reveal database errors', async () => {
+  const lines: unknown[][] = [],
+    before = console.error;
+  console.error = (...v: unknown[]) => {
+    lines.push(v);
+  };
   try {
-    const writeAuditLog = createAuditLogger({
+    const write = createAuditLogger({
       auditLog: {
         create: async () => {
-          throw new Error('database unavailable');
+          throw new Error('sensitive DB text');
         },
       },
     } as never);
-
-    await assert.doesNotReject(() =>
-      writeAuditLog({
-        action: 'payment.failed',
-        entityType: 'Payment',
-        entityId: 'payment-1',
-      }),
-    );
+    await assert.doesNotReject(() => write({ action: 'menu.update', entityType: 'MenuItem' }));
+    assert.deepEqual(lines, [['Audit log write failed']]);
   } finally {
-    console.error = originalConsoleError;
+    console.error = before;
   }
 });

@@ -13,7 +13,7 @@ export function getEffectiveTableStatus(table: AdminTableLike) {
 
   const hasActiveOrder = table.sessions?.some((session) =>
     session.orders?.some((order) => {
-      if (order.status !== 'OPEN' && order.status !== 'PARTIALLY_PAID') return false;
+      if (order.status !== 'OPEN' && order.status !== 'PARTIALLY_PAID' && order.status !== 'PENDING_PAYMENT') return false;
       return order.remaining === undefined || order.remaining === null || Number(order.remaining) > 0;
     }),
   ) ?? false;
