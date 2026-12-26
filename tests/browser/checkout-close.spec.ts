@@ -86,6 +86,26 @@ test('two browser sessions: partial bill, new menu item, cashier posting, day cl
   expect(evidence).toContain('"205,00";"205,00";"0,00"');
   expect(evidence).toContain('Örnek terminal raporuyla eşleşti.');
 
+  // Same real report snapshot shown to the cashier: export from loaded dates, not edited drafts.
+  await page.goto('/admin/reports');
+  await expect(page.getByRole('heading',{name:/Gösterilen dönem:/})).toBeVisible();
+  const originalDay=await page.getByLabel('Başlangıç tarihi').inputValue();
+  const previousDay=new Date(Date.parse(originalDay+'T00:00:00Z')-86400000).toISOString().slice(0,10);
+  await page.getByLabel('Başlangıç tarihi').fill(previousDay);
+  await expect(page.getByText(/Tarih alanları değişti/)).toBeVisible();
+  for(const [name,slug] of [['Rapor özeti','ozet'],['Günlük tahsilat','gunluk-tahsilat'],['Ödeme türleri','odeme-turleri'],['Kapanan adisyonların ürünleri','urunler'],['Masa performansı','masa-performansi']]){
+    const [file]=await Promise.all([page.waitForEvent('download'),page.getByRole('button',{name:name+' CSV indir',exact:true}).click()]);
+    expect(file.suggestedFilename()).toBe(`rapor-${slug}-${originalDay}-${originalDay}.csv`);
+    const bytes=await readFile((await file.path())!,'utf8');
+    expect(bytes.charCodeAt(0)).toBe(0xfeff);
+    expect(bytes).toContain('Başlangıç (TSİ)');
+    if(slug==='odeme-turleri'){
+      expect(bytes).toContain('Fiziksel POS');
+      expect(bytes).not.toContain('mock-stripe');
+      expect(bytes).not.toContain('Test / sandbox');
+    }
+  }
+
   // Only synthetic fixtures. Customer never gains records of the cashier and the closed-visit receipt remains readable.
   expect((await guest.request.get(api+'/api/admin/reports/closing')).status()).toBe(401);
   await phone.goto(receiptUrl);await expect(phone.getByRole('heading',{name:'Deneme ödemesi tamamlandı'})).toBeVisible();

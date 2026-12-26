@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite --config vite.config.ts",
     "build": "tsc -b && vite build --config vite.config.ts",
-    "test": "npm --prefix server test && node --test scripts/demo-settings.test.mjs",
+    "test": "npm --prefix server test && node --test scripts/demo-settings.test.mjs && npm --prefix server run test:report-export",
     "preview": "vite preview --config vite.config.ts",
     "db:preflight": "npm --prefix server run db:preflight",
     "db:verify": "node server/scripts/migration-verify.mjs",
