@@ -1,5 +1,6 @@
 import {useCallback,useEffect,useRef,useState} from 'react';
 import {Link} from 'react-router-dom';
+import {AdjacentDayCollections} from '../../features/closing/AdjacentDayCollections';
 import {ClosingWeek} from '../../features/closing/ClosingWeek';
 import {ClosingHistory} from '../../features/closing/ClosingHistory';
 import {ChannelEntries} from '../../features/closing/ChannelEntries';
@@ -86,6 +87,7 @@ export function ClosingPage(){
     <li>Bu gün başlatılıp hâlâ sonuçlanmamış {box.openAttempts} ödeme var. Sonuçlanmayan tutarlar tahsilat sayılmaz.</li>
     <li>Bu güne ait, sonradan iade durumuna geçen {box.refundedCollectionCount} kayıt var. Bu ekran komisyon, iade günü veya banka aktarımı mutabakatı değildir.</li>
    </ul></section>
+   {!busy&&<AdjacentDayCollections key={box.day+':'+box.generatedAt} current={box} disabled={saving} onChooseDay={d=>{chooseDay(d);document.getElementById('closing-day')?.focus();}}/>}
    <ClosingHistory key={box.day + ':' + box.generatedAt} day={box.day} revision={box.revision} initial={box} />
    <ClosingWeek key={'week:'+box.generatedAt} day={box.day} hasDraft={hasDraft} onChooseDay={d=>{chooseDay(d);document.getElementById('closing-day')?.focus();}}/>
   </>}

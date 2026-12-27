@@ -46,6 +46,24 @@ test('management reports count actual partial principal on collection day; final
  assert.deepEqual(await tablePerformance(prisma,s.r.id,both),[{tableId:s.t.id,tableCode:'1',tableName:'Örnek masa',sessionCount:1,paymentCount:4,revenue:97.73,averageCheck:97.73}]);
  const types=await paymentMethods(prisma,s.r.id,after);assert.deepEqual(types.map(m=>[m.provider,m.total]),[['register-terminal',45],['cash-register',12.5],['iyzico',0.23]]);
  assert.equal((await reportSummary(prisma,outside.r.id,both)).totalRevenue,999);
+ // A late-closing cashier sees distinct calendar days, even one millisecond apart.
+ // Reuse the actual closing ledger queries, not a second implementation of the cutoff.
+ const {dayRange,summarizeCollections}=await import('../src/services/day-close.js');
+ const {collectionGroups,closingEntries}=await import('../src/services/closing-ledger.js');
+ const priorWindow=dayRange('2024-03-01'), currentWindow=dayRange('2024-03-02');
+ const prior=summarizeCollections(await collectionGroups(prisma,s.r.id,priorWindow));
+ const current=summarizeCollections(await collectionGroups(prisma,s.r.id,currentWindow));
+ assert.deepEqual([prior.recordedGrossCents,current.recordedGrossCents],[4101,5992]);
+ assert.deepEqual([prior.recordedPrincipalCents,current.recordedPrincipalCents],[4000,5773]);
+ assert.equal(prior.recordedGrossCents+current.recordedGrossCents,10093);
+ assert.equal(current.buckets.find(v=>v.channel==='demo')!.grossCents,14500);
+ assert.equal(current.otherCurrencyCount,1);
+ const prevCash=await closingEntries(prisma,s.r.id,{window:priorWindow,channel:'cash',basis:'1:4000:101'});
+ const nextPos=await closingEntries(prisma,s.r.id,{window:currentWindow,channel:'terminal',basis:'1:4500:99'});
+ assert.deepEqual(prevCash.entries.map(v=>[v.at,v.grossCents]),[[a.toISOString(),4101]]);
+ assert.deepEqual(nextPos.entries.map(v=>[v.at,v.grossCents]),[[b.toISOString(),4599]]);
+ assert.equal((await closingEntries(prisma,s.r.id,{window:currentWindow,channel:'cash',basis:'0:0:0'})).count,0);
+
 });
 
 

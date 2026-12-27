@@ -71,6 +71,20 @@ test('two browser sessions: partial bill, new menu item, cashier posting, day cl
   await page.getByLabel('Fiziksel POS sayımı (TL)').fill('205,00');
   await expect(page.getByText('Eşleşiyor',{exact:true})).toBeVisible();
   await page.getByLabel(/Sayım notu/).fill('Örnek terminal raporuyla eşleşti.');
+  // Opening the previous calendar day overview must not change or save the selected day's draft.
+  const midnight=page.getByRole('region',{name:'Gece yarısı kontrolü'});
+  await midnight.getByRole('button',{name:'Önceki günü karşılaştır'}).click();
+  await expect(midnight.getByRole('article',{name:/tahsilatları/})).toHaveCount(2);
+  await expect(midnight.getByRole('article').filter({hasText:'(seçili gün)'})).toContainText('205,00');
+  await expect(midnight.getByText(/vardiya veya banka mutabakatı değildir/)).toBeVisible();
+  await midnight.getByRole('button',{name:'Önceki günün sayımını aç'}).click();
+  await expect(page.getByRole('group',{name:'Kaydedilmemiş sayım var'})).toBeVisible();
+  await page.getByRole('button',{name:'Taslağı koru'}).click();
+  await expect(page.getByLabel('Fiziksel POS sayımı (TL)')).toHaveValue('205,00');
+  await expect(page.getByLabel(/Sayım notu/)).toHaveValue('Örnek terminal raporuyla eşleşti.');
+  await midnight.getByRole('button',{name:'Önceki günü gizle'}).click();
+  await expect(midnight.getByRole('article',{name:/tahsilatları/})).toHaveCount(0);
+
   await page.getByRole('button',{name:'Sayımı kaydet'}).click();
   await expect(page.getByRole('status').filter({hasText:'Sayım kaydı saklandı'})).toBeVisible();
   await expect(page.getByText('Örnek terminal raporuyla eşleşti.',{exact:true})).toBeVisible();

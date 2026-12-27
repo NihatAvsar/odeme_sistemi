@@ -98,7 +98,7 @@ export function ReportsPage() {
         <div>
           <h1 className="text-2xl font-semibold">Raporlar</h1>
           <p className="mt-1 max-w-3xl text-sm text-slate-600">
-            Türkiye saatiyle kaydedilen TL tahsilatları. Deneme ödemeleri, iade durumundaki ödemeler ve
+            Türkiye saatiyle takvim günlerine (00.00–24.00) göre kaydedilen TL tahsilatları. Deneme ödemeleri, iade durumundaki ödemeler ve
             kaynağı doğrulanmamış kayıtlar toplam dışıdır.
           </p>
         </div>
