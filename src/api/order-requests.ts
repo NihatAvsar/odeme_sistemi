@@ -43,13 +43,14 @@ export async function getGuestOrderStatus(requestKey: string) {
 }
 
 export async function getPendingOrderRequests() {
-  return fetchJSON<OrderRequestDto[]>('/api/order-requests?status=PENDING_APPROVAL');
+  return fetchJSON<OrderRequestDto[]>('/api/order-requests?status=PENDING_APPROVAL', { signal: AbortSignal.timeout(15_000) });
 }
 
 export async function approveOrderRequest(id: string, adminName = 'Admin') {
   return fetchJSON(`/api/order-requests/${id}/approve`, {
     method: 'POST',
     body: JSON.stringify({ adminName }),
+    signal: AbortSignal.timeout(15_000),
   });
 }
 
@@ -57,5 +58,6 @@ export async function rejectOrderRequest(id: string, adminName = 'Admin', reason
   return fetchJSON(`/api/order-requests/${id}/reject`, {
     method: 'POST',
     body: JSON.stringify({ adminName, reason }),
+    signal: AbortSignal.timeout(15_000),
   });
 }
