@@ -35,12 +35,13 @@ export type AdminTableDto = {
 };
 
 export async function getAdminTables() {
-  return fetchJSON<AdminTableDto[]>('/api/admin/tables');
+  return fetchJSON<AdminTableDto[]>('/api/admin/tables', { signal: AbortSignal.timeout(15_000) });
 }
 
 export async function createAdminTables(input: { restaurantId?: string; count: number; namePrefix?: string; capacity?: number; startCode?: number }) {
   return fetchJSON<{ tables: Array<{ id: string; code: string; name: string | null; qrToken: string }> }>('/api/admin/tables', {
     method: 'POST',
+    signal: AbortSignal.timeout(15_000),
     body: JSON.stringify(input),
   });
 }
@@ -52,6 +53,7 @@ export async function getAdminTable(tableId: string) {
 export async function updateAdminTableStatus(tableId: string, status: 'AVAILABLE' | 'RESERVED') {
   return fetchJSON<AdminTableDto>(`/api/admin/tables/${tableId}/status`, {
     method: 'PATCH',
+    signal: AbortSignal.timeout(15_000),
     body: JSON.stringify({ status }),
   });
 }

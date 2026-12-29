@@ -8,6 +8,7 @@ import { prisma } from './prisma.js';
 export type RealtimeEvents = {
   'order.updated': (p: { tableId: string; orderId: string }) => void;
   'payment.updated': (p: { tableId: string }) => void;
+  'tables.created': (p: { restaurantId: string; count: number }) => void;
   'table.updated': (p: { tableId: string; status: string }) => void;
   'order-request.created': (p: { tableId: string; orderRequestId: string }) => void;
   'order-request.updated': (p: { tableId: string; orderRequestId: string; status: string }) => void;

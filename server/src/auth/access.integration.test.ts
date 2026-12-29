@@ -338,6 +338,41 @@ test(
           assert.deepEqual(staffBEvents, []);
         },
       );
+      await t.test('committed table batches and reservation changes notify only eligible restaurant staff', async () => {
+        const kitchenA = await connect('staff', kitchen);
+        const waitA = await connect('staff', waiter);
+        const unwanted: string[] = [];
+        for (const socket of [staffB, guestA, kitchenA]) {
+          socket.on('tables.created', () => unwanted.push('tables.created'));
+          socket.on('table.updated', () => unwanted.push('table.updated'));
+        }
+        const onCreate = recv(waitA, 'tables.created');
+        const created = await req('/api/admin/tables', 'POST', { count: 1, startCode: 1234 }, ownerA);
+        assert.equal(created.status, 201);
+        const { tables: [fresh] } = (await created.json()) as { tables: Array<{ id: string; code: string }> };
+        assert.equal(fresh.code, '1234');
+        assert.deepEqual(await onCreate, { restaurantId: a.id, count: 1 });
+        assert.equal((await prisma.table.findUniqueOrThrow({ where: { id: fresh.id } })).status, 'AVAILABLE');
+
+        const observed: unknown[] = [];
+        staffA.on('table.updated', p => observed.push(p));
+        const onReserve = Promise.all([recv(waitA, 'table.updated'), recv(staffA, 'table.updated')]);
+        assert.equal((await req('/api/admin/tables/' + fresh.id + '/status', 'PATCH', { status: 'RESERVED' }, ownerA)).status, 200);
+        assert.deepEqual(await onReserve, [waitA, staffA].map(() => ({ tableId: fresh.id, status: 'RESERVED' })));
+        assert.equal((await prisma.table.findUniqueOrThrow({ where: { id: fresh.id } })).status, 'RESERVED');
+        assert.equal((await req('/api/admin/tables/' + fresh.id + '/status', 'PATCH', { status: 'AVAILABLE' }, ownerB)).status, 404);
+        assert.equal((await req('/api/admin/tables/' + a.tableId + '/status', 'PATCH', { status: 'RESERVED' }, ownerA)).status, 409);
+        const onRelease = Promise.all([recv(waitA, 'table.updated'), recv(staffA, 'table.updated')]);
+        assert.equal((await req('/api/admin/tables/' + fresh.id + '/status', 'PATCH', { status: 'AVAILABLE' }, waiter)).status, 200);
+        assert.deepEqual(await onRelease, [waitA, staffA].map(() => ({ tableId: fresh.id, status: 'AVAILABLE' })));
+        assert.equal((await prisma.table.findUniqueOrThrow({ where: { id: fresh.id } })).status, 'AVAILABLE');
+        // Verify no extra events, then allow asynchronous audience checks to finish.
+        assert.deepEqual(observed, [{ tableId: fresh.id, status: 'RESERVED' }, { tableId: fresh.id, status: 'AVAILABLE' }]);
+        await new Promise(resolve => setTimeout(resolve, 100));
+        assert.deepEqual(unwanted, []);
+        waitA.disconnect();
+        kitchenA.disconnect();
+      });
       await t.test('receipts stay readable for the same closed visit only', async () => {
         await prisma.tableSession.update({
           where: { id: ga.visitId },

@@ -3,7 +3,7 @@ import {Link} from 'react-router-dom';
 import {getOverview,type FloorTable} from '../../api/overview';
 import {useLiveStaffData} from '../../features/staff/useLiveStaffData';
 import {getTableStatusLabel,getTableStatusStyles} from './table-status';
-const events=['table.updated','order.updated','order-request.created','order-request.updated','table.action.created','table.action.updated'] as const;
+const events=['tables.created','table.updated','order.updated','order-request.created','order-request.updated','table.action.created','table.action.updated'] as const;
 const tr=new Intl.Collator('tr',{numeric:true});
 const priority=(t:FloorTable)=>t.waiterCalls||t.billRequests||t.notes?0:t.requests?1:t.status==='OCCUPIED'?2:t.status==='CLEANING'?3:t.status==='RESERVED'?4:t.status==='AVAILABLE'?5:6;
 const fold=(s:string)=>s.toLocaleLowerCase('tr-TR');

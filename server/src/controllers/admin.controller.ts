@@ -7,6 +7,7 @@ import { createOpaqueToken } from '../auth/tokens.js';
 import { kitchenRouter } from './kitchen.controller.js';
 import { Router } from 'express';
 import { prisma } from '../lib/prisma.js';
+import { realtimeGateway } from '../lib/realtime.js';
 import { requireAdminAuth, allowRoles, staffOf } from '../middleware/admin-auth.js';
 import { adminMenuRouter } from './admin-menu.controller.js';
 import { groupOrderItems } from '../lib/order-presenter.js';
@@ -78,6 +79,7 @@ adminRouter.post('/tables', allowRoles('OWNER'), validate({ body: newTables }), 
       ...getAuditRequestContext(req),
     });
 
+    realtimeGateway.emitToRestaurant(resolvedRestaurantId, 'tables.created', { restaurantId: resolvedRestaurantId, count: tables.length });
     res.status(201).json({ tables });
   } catch (error) {
     if(error instanceof RangeError && error.message==='TABLE_CODE_RANGE'){res.status(400).json({message:'Masa kodu aralığı dolu; daha düşük bir başlangıç kodu seçin.'});return;}
@@ -129,6 +131,7 @@ adminRouter.patch('/tables/:tableId/status', allowRoles('OWNER','CASHIER','WAITE
     if(change.http!==200){res.status(change.http).json({message:change.message});return;}
     await writeAuditLog({restaurantId,action:'table.status_update',entityType:'Table',entityId:tableId,
       payload:{before:change.before,after:status},...getAuditRequestContext(req)});
+    realtimeGateway.emitToRestaurant(restaurantId, 'table.updated', { tableId, status: change.updated.status });
     res.json(change.updated);
   } catch (error) {
     next(error);

@@ -1,17 +1,25 @@
 import { useStaffIdentity } from '../../features/staff/StaffContext';
 // src/routes/admin/TablesPage.tsx
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { TableQrCard } from '../../components/qr/TableQrCard';
 import { createAdminTables, getAdminTables, updateAdminTableStatus, type AdminTableDto } from '../../api/admin';
+import { ApiError } from '../../api/client';
+import { useLiveStaffData } from '../../features/staff/useLiveStaffData';
 import { downloadCanvasPng, getTableQrUrl } from '../../functions/qr';
 import { adminButtonClass, adminCardClass, adminPageClass, adminSecondaryButtonClass, adminSectionClass, adminStatCardClass, getAdminSummaryToneClasses } from './admin-theme';
 import { getTableStatusLabel, getTableStatusStyles } from './table-status';
 
+const events = ['tables.created', 'table.updated', 'order.updated', 'order-request.created', 'order-request.updated', 'payment.updated'] as const;
+const collator = new Intl.Collator('tr-TR', { numeric: true });
+const disabledStyle = ' disabled:cursor-not-allowed disabled:opacity-50 disabled:transform-none';
+
 export function TablesPage() {
   const staff=useStaffIdentity();
-  const [createError,setCreateError]=useState('');
-  const [tables, setTables] = useState<AdminTableDto[]>([]);
+  const { data, issue, busy, updated, refresh } = useLiveStaffData(getAdminTables, events);
+  const [actionError, setActionError] = useState('');
+  const [actionMessage, setActionMessage] = useState('');
+  const locked = useRef(false);
   const [createdTables, setCreatedTables] = useState<Array<{ id: string; code: string; name: string | null; qrToken: string }>>([]);
   const [count, setCount] = useState('1');
   const [startCode, setStartCode] = useState('');
@@ -20,21 +28,20 @@ export function TablesPage() {
   const [printTables, setPrintTables] = useState<AdminTableDto[]>([]);
   const [updatingTableId, setUpdatingTableId] = useState<string | null>(null);
 
-  useEffect(() => {
-    void getAdminTables().then(setTables);
-  }, []);
+  const actionDisabled = busy || data === null || Boolean(issue) || creating || updatingTableId !== null;
 
   const sortedTables = useMemo(() => {
     const order = { PENDING_APPROVAL: 0, OCCUPIED: 1, CLEANING: 2, RESERVED: 3, AVAILABLE: 4, DISABLED: 5 } as const;
-    return [...tables].sort((a, b) => {
+    return [...(data ?? [])].sort((a, b) => {
       const aRank = order[a.status as keyof typeof order] ?? 99;
       const bRank = order[b.status as keyof typeof order] ?? 99;
       if (aRank !== bRank) return aRank - bRank;
-      return Number(a.code) - Number(b.code);
+      return collator.compare(a.code, b.code) || a.id.localeCompare(b.id);
     });
-  }, [tables]);
+  }, [data]);
 
   const summary = useMemo(() => {
+    const tables = data ?? [];
     const occupied = tables.filter((table) => table.status === 'OCCUPIED').length;
     const pending = tables.filter((table) => table.status === 'PENDING_APPROVAL').length;
     const cleaning = tables.filter((table) => table.status === 'CLEANING').length;
@@ -42,7 +49,7 @@ export function TablesPage() {
     const reserved = tables.filter((table) => table.status === 'RESERVED').length;
 
     return { total: tables.length, occupied, pending, cleaning, available, reserved };
-  }, [tables]);
+  }, [data]);
 
   useEffect(() => {
     if (printTables.length === 0) return;
@@ -63,13 +70,52 @@ export function TablesPage() {
     downloadCanvasPng(canvas, `masa-${table.code}-qr.png`);
   };
 
+  const reportFailure = (error: unknown) => {
+    const detail = error instanceof ApiError ? error.message + ' ' : '';
+    setActionError(detail + 'İşlem sonucu doğrulanamadı. Yeni işlem yapmadan önce güncel masa durumlarını kontrol edin.');
+  };
+
   const updateTableStatus = async (table: AdminTableDto, status: 'AVAILABLE' | 'RESERVED') => {
+    if (locked.current || actionDisabled) return;
+    locked.current = true;
     setUpdatingTableId(table.id);
+    setActionError('');
+    setActionMessage('');
     try {
       await updateAdminTableStatus(table.id, status);
-      await getAdminTables().then(setTables);
+      setActionMessage('Masa ' + table.code + ': ' + (status === 'RESERVED' ? 'rezerve edildi.' : 'rezervasyon kaldırıldı.'));
+    } catch (error) {
+      reportFailure(error);
     } finally {
+      refresh();
       setUpdatingTableId(null);
+      locked.current = false;
+    }
+  };
+
+  const createTables = async () => {
+    if (locked.current || actionDisabled) return;
+    setActionError('');
+    setActionMessage('');
+    setCreatedTables([]);
+    const amount = Number(count);
+    const start = startCode.trim() ? Number(startCode) : undefined;
+    if (!Number.isInteger(amount) || amount < 1 || amount > 50 ||
+        (start !== undefined && (!Number.isInteger(start) || start < 1 || start > 999999))) {
+      setActionError('Masa sayısı 1–50, başlangıç kodu boş veya 1–999999 arasında bir tam sayı olmalıdır.');
+      return;
+    }
+    locked.current = true;
+    setCreating(true);
+    try {
+      const result = await createAdminTables({ count: amount, startCode: start, namePrefix: 'Masa', capacity: 4 });
+      setCreatedTables(result.tables);
+    } catch (error) {
+      reportFailure(error);
+    } finally {
+      refresh();
+      setCreating(false);
+      locked.current = false;
     }
   };
 
@@ -84,11 +130,22 @@ export function TablesPage() {
         <div className="flex flex-wrap gap-2">
           {staff.role==='OWNER' && <Link to="/admin/menu" className={adminSecondaryButtonClass}>Menü</Link>}
           <Link to="/admin/dashboard" className={adminSecondaryButtonClass}>Dashboard</Link>
-          <button type="button" onClick={() => setPrintTables(sortedTables)} className={adminButtonClass}>
+          <button type="button" disabled={actionDisabled || sortedTables.length === 0} onClick={() => setPrintTables(sortedTables)} className={adminButtonClass}>
             Tüm QR Kodları Yazdır
           </button>
         </div>
       </div>
+
+      <section className={adminSectionClass}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="text-sm text-slate-600">{updated ? 'Son güncelleme: ' + updated.toLocaleString('tr-TR', { timeZone: 'Europe/Istanbul', dateStyle: 'short', timeStyle: 'short' }) : 'Henüz masa listesi alınmadı'}{busy && ' · Yenileniyor…'}</p>
+          <button type="button" disabled={busy || creating || updatingTableId !== null} onClick={refresh} className={adminSecondaryButtonClass + disabledStyle}>Listeyi yenile</button>
+        </div>
+        {issue && <p role="alert" className="mt-3 rounded-xl bg-amber-50 p-3 text-sm text-amber-950">Masa listesi güncellenemedi. {data !== null ? 'Son alınan liste gösteriliyor; rezervasyon ve masa oluşturma kapalı.' : 'Masa durumları henüz doğrulanamadı.'} Bağlantınızı kontrol edip listeyi yenileyin.</p>}
+        {actionError && <p role="alert" className="mt-3 rounded-xl bg-rose-50 p-3 text-sm text-rose-800">{actionError}</p>}
+        {actionMessage && <p role="status" className="mt-3 rounded-xl bg-emerald-50 p-3 text-sm text-emerald-900">{actionMessage}</p>}
+        {data === null && busy && !issue && <p role="status" className="mt-3 text-sm text-slate-600">Masalar yükleniyor…</p>}
+      </section>
 
       <div className="hidden">
         {sortedTables.map((table) => (
@@ -108,48 +165,34 @@ export function TablesPage() {
         ))}
       </div>
 
-      <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-6">
+      {data !== null && <section aria-label={issue || busy ? 'Son alınan masa özeti' : 'Masa özeti'} aria-busy={busy} className="grid gap-4 md:grid-cols-2 xl:grid-cols-6">
         <StatCard label="Toplam Masa" value={summary.total} tone="brand" />
         <StatCard label="Müşteri Var" value={summary.occupied} tone="sky" />
         <StatCard label="Bekleyen Sipariş" value={summary.pending} tone="amber" />
         <StatCard label="Temizleniyor" value={summary.cleaning} tone="violet" />
         <StatCard label="Müşteri Yok" value={summary.available} tone="rose" />
         <StatCard label="Rezerve" value={summary.reserved} tone="amber" />
-      </section>
+      </section>}
 
       {staff.role==='OWNER' && <section className={adminSectionClass}>
         <div className="flex flex-wrap items-end gap-3">
           <label className="flex flex-col text-sm text-slate-700">
             Masa sayısı
-            <input type="number" min="1" max="50" value={count} onChange={(e) => setCount(e.target.value)} className="mt-1 rounded-2xl border border-slate-200 bg-white/90 px-3 py-2.5 outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-200" />
+            <input type="number" min="1" max="50" disabled={creating} value={count} onChange={(e) => setCount(e.target.value)} className="mt-1 rounded-2xl border border-slate-200 bg-white/90 px-3 py-2.5 outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-200" />
           </label>
           <label className="flex flex-col text-sm text-slate-700">
             Başlangıç kodu
-            <input type="number" min="1" max="999999" value={startCode} onChange={(e) => setStartCode(e.target.value)} className="mt-1 rounded-2xl border border-slate-200 bg-white/90 px-3 py-2.5 outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-200" />
+            <input type="number" min="1" max="999999" disabled={creating} value={startCode} onChange={(e) => setStartCode(e.target.value)} className="mt-1 rounded-2xl border border-slate-200 bg-white/90 px-3 py-2.5 outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-200" />
           </label>
           <button
             type="button"
-            disabled={creating}
-            onClick={async () => {
-              setCreateError('');setCreating(true);
-              try {
-              const result = await createAdminTables({
-                count: Number(count) || 1,
-                startCode: startCode ? Number(startCode) : undefined,
-                namePrefix: 'Masa',
-                capacity: 4,
-              });
-              setCreatedTables(result.tables);
-              await getAdminTables().then(setTables);
-              } catch (error) {setCreateError(error instanceof Error?error.message:'Masalar oluşturulamadı.');}
-              finally {setCreating(false);}
-            }}
+            disabled={actionDisabled}
+            onClick={() => void createTables()}
             className={adminButtonClass}
           >
             {creating ? 'Oluşturuluyor...' : 'Masaları Çoğalt'}
           </button>
         </div>
-        {createError&&<p role="alert" className="mt-2 text-sm text-rose-700">{createError}</p>}
       </section>}
 
       {createdTables.length > 0 ? (
@@ -158,9 +201,10 @@ export function TablesPage() {
         </div>
       ) : null}
 
-      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+      {data !== null && sortedTables.length === 0 && !busy && !issue && <p role="status" className="rounded-xl bg-white p-4 text-sm text-slate-600">Henüz masa yok.</p>}
+      <div aria-label="Masa listesi" aria-busy={busy} className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         {sortedTables.map((table) => (
-          <div key={table.id} className={`${adminCardClass} ${getTableStatusStyles(table.status).card}`}>
+          <article key={table.id} aria-label={`Masa ${table.code}`} className={`${adminCardClass} ${getTableStatusStyles(table.status).card}`}>
             <Link to={`/admin/tables/${table.id}`} className="block">
               <div className="flex items-start justify-between gap-3">
                 <div>
@@ -200,12 +244,12 @@ export function TablesPage() {
                 Müşteri Ekranı
               </Link>
               {table.status === 'AVAILABLE' ? (
-                <button type="button" disabled={updatingTableId === table.id} onClick={() => void updateTableStatus(table, 'RESERVED')} className={adminSecondaryButtonClass}>
+                <button type="button" disabled={actionDisabled} onClick={() => void updateTableStatus(table, 'RESERVED')} className={adminSecondaryButtonClass + disabledStyle}>
                   {updatingTableId === table.id ? 'İşleniyor...' : 'Rezerve Et'}
                 </button>
               ) : null}
               {table.status === 'RESERVED' ? (
-                <button type="button" disabled={updatingTableId === table.id} onClick={() => void updateTableStatus(table, 'AVAILABLE')} className={adminSecondaryButtonClass}>
+                <button type="button" disabled={actionDisabled} onClick={() => void updateTableStatus(table, 'AVAILABLE')} className={adminSecondaryButtonClass + disabledStyle}>
                   {updatingTableId === table.id ? 'İşleniyor...' : 'Rezervasyonu Aç'}
                 </button>
               ) : null}
@@ -215,7 +259,7 @@ export function TablesPage() {
                 <TableQrCard tableCode={table.code} tableName={table.name} url={getTableQrUrl(table.qrToken)} />
               </div>
             ) : null}
-          </div>
+          </article>
         ))}
       </div>
     </main>
