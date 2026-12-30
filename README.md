@@ -113,7 +113,7 @@ npm run dev
 
 ## İşleyiş ve sınırlar
 
-- Masa notları, garson çağrıları ve istenen hesaplar gerçek zamanlı güncellenir. Açık/görüldü istekler hizmet tamamlanana kadar görünebilir.
+- Masa notları, garson çağrıları ve istenen hesaplar gerçek zamanlı güncellenir. Açık/görüldü istekler hizmet tamamlanana kadar görünebilir. Masa istekleri ekranında bağlantı kesilirse son alınan liste işlem yapılamaz halde gösterilir; filtreler karışmaz ve bağlantı geri geldiğinde liste yenilenir. Hesap isteğini tamamlamak tahsilat veya adisyon kapatma işlemi değildir.
 - **Masa durumları:** boş (`AVAILABLE`), kullanımda (`OCCUPIED`), temizleniyor (`CLEANING`), rezerve veya kapalı. “Bekleyen sipariş” ayrıca sunulan bir operasyon etiketidir. Uygun kapanıştan sonra temizlik için üç dakikalık süre tanınır.
 - **Menü görselleri:** menü düzenleme ekranı bir görsel URL'sini kaydeder; kendisi dosya yüklemez. URL yoksa metin kartı çalışır. Başkasının içerik ya da görselini izinsiz kullanmayın.
 - Personel: işletme sahibi, kasiyer, servis, mutfak. Güvenlik sadece sayfadaki bağlantıları gizlemekten ibaret değildir; HTTP ve Socket.IO erişimi restoran, görev ve ziyaret üzerinden sunucuda doğrulanır.

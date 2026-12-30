@@ -53,6 +53,24 @@ test('two browser sessions: partial bill, new menu item, cashier posting, day cl
       await expect(k.getByRole('region',{name:'Servise hazır',exact:true})).toContainText('Künefe');await k.screenshot({path:info.outputPath('kitchen-board.png')});
     }finally{await kitchen.close();}
   }
+  // A real guest bill request arrives in the staff queue and completing it
+  // must leave the outstanding adisyon unchanged for the explicit tender below.
+  await page.goto('/admin/table-actions');
+  const openQueue=page.getByRole('article',{name:'Masa 12 · Garson Çağırma'});
+  await expect(openQueue.getByRole('button',{name:'Görüldü'})).toBeEnabled();
+  await phone.getByRole('button',{name:'Hesap İste',exact:true}).click();
+  await expect(phone.getByRole('button',{name:'Hesap istendi',exact:true})).toBeVisible();
+  const billRequest=page.getByRole('article',{name:'Masa 12 · Hesap İsteme'});
+  await expect(billRequest.getByRole('button',{name:'Hesap isteğini tamamla'})).toBeEnabled();
+  await billRequest.getByRole('button',{name:'Görüldü'}).click();
+  await expect(billRequest).toHaveCount(0);
+  await page.getByRole('button',{name:'Görüldü',exact:true}).and(page.locator('[aria-pressed]')).click();
+  await expect(billRequest.getByRole('button',{name:'Hesap isteğini tamamla'})).toBeEnabled();
+  await billRequest.getByRole('button',{name:'Hesap isteğini tamamla'}).click();
+  await expect(billRequest).toHaveCount(0);
+  await page.getByRole('button',{name:'Çözüldü',exact:true}).click();
+  await expect(billRequest).toBeVisible();
+  await expect(billRequest.getByRole('button')).toHaveCount(0);
   await page.goto('/admin/tables/table-12');
   const tender=page.getByRole('region',{name:'Kasa tahsilatı'});
   await expect(tender).toContainText('205,00');
