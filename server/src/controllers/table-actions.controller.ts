@@ -6,6 +6,7 @@ import { guestVisit } from '../middleware/guest-auth.js';
 import { isOpaqueToken } from '../auth/tokens.js';
 import { getAuditRequestContext, writeAuditLog } from '../lib/audit.js';
 import { validate } from '../middleware/validate.js';
+import { advanceTableAction } from '../services/table-action-transition.js';
 import { params, tableActionCreateBody, tableActionUpdateBody } from '../schemas/api.js';
 
 const actionTypes = ['CALL_WAITER', 'REQUEST_BILL', 'SEND_NOTE'] as const;
@@ -144,31 +145,26 @@ adminTableActionsRouter.patch('/:actionId', validate({ params: params.actionId, 
       return;
     }
 
-    const existingAction = await prisma.tableAction.findUnique({
-      where: { id: actionId, restaurantId:staffOf(req).restaurantId },
-      include: {
-        table: true,
-        session: true,
-      },
+    const staff = staffOf(req);
+    const result = await advanceTableAction(prisma, {
+      id: actionId, restaurantId: staff.restaurantId, actorId: staff.id, status,
     });
-
-    if (!existingAction) {
+    if (result.kind === 'missing') {
       res.status(404).json({ message: 'Table action not found' });
       return;
     }
-
-    const action = await prisma.tableAction.update({
-      where: { id: actionId, restaurantId:staffOf(req).restaurantId },
-      data: {
-        status,
-        resolvedAt: status === 'RESOLVED' || status === 'CANCELLED' ? new Date() : null,
-        resolvedBy: staffOf(req).id,
-      },
-      include: {
-        table: true,
-        session: true,
-      },
-    });
+    if (result.kind === 'conflict') {
+      res.status(409).json({
+        code: 'TABLE_ACTION_CHANGED',
+        message: 'Masa isteğinin durumu değişmiş veya artık kapalı. Güncel listeyi kontrol edin.',
+      });
+      return;
+    }
+    if (result.kind === 'unchanged') {
+      res.json(result.action);
+      return;
+    }
+    const action = result.action;
 
     await writeAuditLog({
       restaurantId: action.restaurantId,
@@ -176,7 +172,7 @@ adminTableActionsRouter.patch('/:actionId', validate({ params: params.actionId, 
       action: 'table_action.update',
       entityType: 'TableAction',
       entityId: action.id,
-      payload: { before: { status: existingAction.status }, after: { status: action.status, resolvedAt: action.resolvedAt } },
+      payload: { before: { status: result.before }, after: { status: action.status, resolvedAt: action.resolvedAt } },
       ...getAuditRequestContext(req),
     });
 

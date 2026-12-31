@@ -270,9 +270,43 @@ test(
             .status,
           200,
         );
+        const completed = await prisma.tableAction.findUniqueOrThrow({ where: { id: action.id } });
+        assert.equal(completed.status, 'RESOLVED');
+        assert.ok(completed.resolvedAt);
+        for (const status of ['OPEN', 'ACKNOWLEDGED', 'CANCELLED']) {
+          const stale = await req('/api/admin/table-actions/' + action.id, 'PATCH', { status }, ownerA);
+          assert.equal(stale.status, 409);
+          assert.equal((await stale.json() as { code: string }).code, 'TABLE_ACTION_CHANGED');
+        }
+        assert.equal((await req('/api/admin/table-actions/' + action.id, 'PATCH', { status: 'RESOLVED' }, ownerA)).status, 200);
+        const unchanged = await prisma.tableAction.findUniqueOrThrow({ where: { id: action.id } });
+        assert.deepEqual(unchanged, completed);
+        assert.equal(await prisma.auditLog.count({ where: { entityId: action.id, action: 'table_action.update' } }), 1);
         assert.equal(await prisma.payment.count({ where: { orderId: oa.id } }), 1);
         const row = await prisma.order.findUniqueOrThrow({ where: { id: oa.id } });
         assert.equal(Number(row.paidTotal), 0);
+      });
+      await t.test('competing staff terminal decisions commit once and never overwrite the winner', async () => {
+        const call = await req('/api/tables/' + a.qr + '/actions', 'POST', { type: 'CALL_WAITER' }, ga.cookie);
+        assert.equal(call.status, 201);
+        const action = await call.json() as { id: string };
+        const path = '/api/admin/table-actions/' + action.id;
+        const responses = await Promise.all([
+          req(path, 'PATCH', { status: 'RESOLVED' }, ownerA),
+          req(path, 'PATCH', { status: 'CANCELLED' }, cashier),
+        ]);
+        assert.deepEqual(responses.map(r => r.status).sort(), [200, 409]);
+        const winner = await responses.find(r => r.status === 200)!.json() as { status: string; resolvedBy: string; resolvedAt: string };
+        const conflict = await responses.find(r => r.status === 409)!.json() as { code: string };
+        assert.equal(conflict.code, 'TABLE_ACTION_CHANGED');
+        const saved = await prisma.tableAction.findUniqueOrThrow({ where: { id: action.id } });
+        assert.equal(saved.status, winner.status);
+        assert.equal(saved.resolvedBy, winner.resolvedBy);
+        assert.equal(saved.resolvedAt?.toISOString(), winner.resolvedAt);
+        const audit = await prisma.auditLog.findMany({ where: { entityId: action.id, action: 'table_action.update' } });
+        assert.equal(audit.length, 1);
+        assert.equal(audit[0].actorId, saved.resolvedBy);
+        assert.equal(await prisma.payment.count({ where: { orderId: oa.id } }), 1);
       });
       await t.test(
         'customer names and note bodies remain solely in their business records, not operational audit',
