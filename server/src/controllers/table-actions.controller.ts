@@ -41,52 +41,60 @@ tableActionsRouter.post('/:tableCode/actions', validate({ params: params.tableCo
       return;
     }
 
-    const visit=await guestVisit(req,res); if(!visit)return;
-    if(!isOpaqueToken(tableCode) || visit.tableSession.status!=='OPEN'){res.status(404).json({message:'Masa bulunamadı.'});return;}
-    const table = await prisma.table.findFirst({
-      where: { id:visit.tableSession.tableId,qrToken:tableCode },
-      include: { restaurant: true },
-    });
-
-    if (!table || table.qrToken !== tableCode) {
-      res.status(404).json({ message: 'Table not found' });
+    const visit = await guestVisit(req, res);
+    if (!visit) return;
+    if (!isOpaqueToken(tableCode) || visit.tableSession.status !== 'OPEN') {
+      res.status(404).json({ message: 'Masa bulunamadı.' });
       return;
     }
+    const { restaurantId, tableId } = visit.tableSession;
+    const result = await prisma.$transaction(async (tx) => {
+      // Use the same physical table -> visit lock order as QR scans and settlement.
+      // Concurrent submissions serialize, and a visit that closes while waiting cannot create an action.
+      const tables = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM tables WHERE id = ${tableId} AND restaurantId = ${restaurantId} AND qrToken = ${tableCode} FOR UPDATE`;
+      if (!tables.length) return { kind: 'missing' } as const;
+      await tx.$queryRaw`SELECT id FROM table_sessions WHERE id = ${visit.tableSessionId} AND tableId = ${tableId} AND restaurantId = ${restaurantId} FOR UPDATE`;
+      const session = await tx.tableSession.findFirst({
+        where: { id: visit.tableSessionId, restaurantId, tableId, status: 'OPEN',
+          table: { status: { in: ['AVAILABLE', 'OCCUPIED'] } } },
+        select: { id: true },
+      });
+      if (!session) return { kind: 'closed' } as const;
+      const existingOpen = await tx.tableAction.findFirst({
+        where: { restaurantId, tableId, sessionId: session.id, type, status: 'OPEN' },
+        select: { id: true },
+      });
+      if (existingOpen) {
+        // Never return a prior customer's (or another phone's) note to a guest.
+        return { kind: 'duplicate' } as const;
+      }
+      const action = await tx.tableAction.create({
+        data: { restaurantId, tableId, sessionId: session.id, type, message: cleanMessage },
+      });
+      return { kind: 'created', action } as const;
+    }, { isolationLevel: 'ReadCommitted' });
 
-    const session = await prisma.tableSession.findFirst({
-      where: { id:visit.tableSessionId, tableId: table.id, status: 'OPEN' },
-      orderBy: { openedAt: 'desc' },
-    });
-
-    if (!session) {res.status(409).json({message:'Masa oturumu kapanmış.'});return;}
-    const existingOpen = await prisma.tableAction.findFirst({
-      where: {
-        tableId: table.id,
-        type,
-        status: 'OPEN',
-      },
-      orderBy: { createdAt: 'desc' },
-      include: { table: true, session: true },
-    });
-
-    if (existingOpen) {
-      res.status(409).json({ message: 'Bu istek zaten iletildi', action: existingOpen });
+    if (result.kind === 'missing') {
+      res.status(404).json({ message: 'Masa bulunamadı.' });
       return;
     }
-
-    const action = await prisma.tableAction.create({
-      data: {
-        restaurantId: table.restaurantId,
-        tableId: table.id,
-        sessionId: session?.id,
-        type,
-        message: cleanMessage,
-      },
-      include: { table: true, session: true },
-    });
+    if (result.kind === 'closed') {
+      res.status(409).json({ message: 'Masa oturumu kapanmış veya isteğe kapalı.' });
+      return;
+    }
+    if (result.kind === 'duplicate') {
+      res.status(409).json({
+        code: 'TABLE_ACTION_ALREADY_OPEN',
+        message: type === 'SEND_NOTE'
+          ? 'Bu masada açık bir not var. Yeni notunuz iletilmedi; lütfen mevcut isteğin tamamlanmasını bekleyin.'
+          : 'Bu istek zaten iletildi',
+      });
+      return;
+    }
+    const { action } = result;
 
     await writeAuditLog({
-      restaurantId: table.restaurantId,
+      restaurantId,
       action: 'table_action.create',
       entityType: 'TableAction',
       entityId: action.id,
@@ -94,16 +102,16 @@ tableActionsRouter.post('/:tableCode/actions', validate({ params: params.tableCo
       ...getAuditRequestContext(req),
     });
 
-    realtimeGateway.emitToRestaurant(table.restaurantId, 'table.action.created', {
-      restaurantId: table.restaurantId,
-      tableId: table.id,
+    realtimeGateway.emitToRestaurant(restaurantId, 'table.action.created', {
+      restaurantId,
+      tableId,
       actionId: action.id,
       type,
     });
 
-    realtimeGateway.emitToTable(table.id, 'table.action.created', {
-      restaurantId: table.restaurantId,
-      tableId: table.id,
+    realtimeGateway.emitToTable(tableId, 'table.action.created', {
+      restaurantId,
+      tableId,
       actionId: action.id,
       type,
     });

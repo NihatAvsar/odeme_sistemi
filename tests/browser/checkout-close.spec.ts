@@ -53,9 +53,32 @@ test('two browser sessions: partial bill, new menu item, cashier posting, day cl
       await expect(k.getByRole('region',{name:'Servise hazır',exact:true})).toContainText('Künefe');await k.screenshot({path:info.outputPath('kitchen-board.png')});
     }finally{await kitchen.close();}
   }
+  // Another phone must not be told that its different note reached staff when an open note exists.
+  const firstNote='Test için ilk servis notu';
+  const nextNote='Test için ikinci servis notu';
+  await phone.getByPlaceholder('Restorana not gönder').fill(firstNote);
+  await phone.getByRole('button',{name:'Not Gönder',exact:true}).click();
+  await expect(phone.getByRole('button',{name:'Not gönderildi',exact:true})).toBeVisible();
+  const secondGuest=await browser.newContext({baseURL:site,viewport:{width:390,height:844},locale:'tr-TR'});
+  try{
+    const secondPhone=await secondGuest.newPage();await secondPhone.goto(qr!);
+    const draft=secondPhone.getByPlaceholder('Restorana not gönder');
+    await draft.fill(nextNote);
+    await secondPhone.getByRole('button',{name:'Not Gönder',exact:true}).click();
+    await expect(secondPhone.getByText(/Yeni notunuz iletilmedi/)).toBeVisible();
+    await expect(draft).toHaveValue(nextNote);
+    await expect(secondPhone.getByRole('button',{name:'Not Gönder',exact:true})).toBeEnabled();
+    await expect(secondPhone.getByText(firstNote,{exact:true})).toHaveCount(0);
+  }finally{await secondGuest.close();}
   // A real guest bill request arrives in the staff queue and completing it
   // must leave the outstanding adisyon unchanged for the explicit tender below.
   await page.goto('/admin/table-actions');
+  const noteCard=page.getByRole('article',{name:'Masa 12 · Not'});
+  await expect(noteCard).toHaveCount(1);
+  await expect(noteCard).toContainText(firstNote);
+  await expect(page.getByText(nextNote,{exact:true})).toHaveCount(0);
+  await noteCard.getByRole('button',{name:'İsteği tamamla'}).click();
+  await expect(noteCard).toHaveCount(0);
   const openQueue=page.getByRole('article',{name:'Masa 12 · Garson Çağırma'});
   await expect(openQueue.getByRole('button',{name:'Görüldü'})).toBeEnabled();
   await phone.getByRole('button',{name:'Hesap İste',exact:true}).click();

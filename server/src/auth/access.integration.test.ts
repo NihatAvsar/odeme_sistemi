@@ -308,6 +308,48 @@ test(
         assert.equal(audit[0].actorId, saved.resolvedBy);
         assert.equal(await prisma.payment.count({ where: { orderId: oa.id } }), 1);
       });
+      await t.test('table action retries are atomic and previous visits never expose or block notes', async () => {
+        const qr = createOpaqueToken();
+        const table = await prisma.table.create({ data: { restaurantId: a.id, code: '901', qrToken: qr } });
+        const post = (cookie: string, type: string, message?: string) =>
+          req('/api/tables/' + qr + '/actions', 'POST', { type, message }, cookie);
+        const old = await visit(qr);
+        const oldNote = 'previous visit private fixture';
+        const first = await post(old.cookie, 'SEND_NOTE', oldNote);
+        assert.equal(first.status, 201);
+        const oldAction = await first.json() as { id: string; sessionId: string };
+        assert.equal(oldAction.sessionId, old.visitId);
+        // A closed, non-financial visit with an unfinished service note is a valid historical state.
+        await prisma.tableSession.update({ where: { id: old.visitId }, data: { status: 'CLOSED', closedAt: new Date() } });
+        assert.equal((await post(old.cookie, 'SEND_NOTE', 'stale visitor')).status, 404);
+        const [current, secondPhone] = await Promise.all([visit(qr), visit(qr)]);
+        assert.notEqual(current.visitId, old.visitId);
+        assert.equal(current.visitId, secondPhone.visitId);
+        const newNote = 'current visit fixture';
+        const newResult = await post(current.cookie, 'SEND_NOTE', newNote);
+        assert.equal(newResult.status, 201);
+        const newAction = await newResult.json() as { id: string; sessionId: string };
+        assert.equal(newAction.sessionId, current.visitId);
+        assert.notEqual(newAction.id, oldAction.id);
+        const conflict = await post(secondPhone.cookie, 'SEND_NOTE', 'different note');
+        assert.equal(conflict.status, 409);
+        const conflictBody = await conflict.text();
+        assert.equal(JSON.parse(conflictBody).code, 'TABLE_ACTION_ALREADY_OPEN');
+        assert.ok(conflictBody.includes('Yeni notunuz iletilmedi'));
+        for (const secret of [oldNote, newNote, newAction.id, oldAction.id, qr]) assert.ok(!conflictBody.includes(secret));
+        const calls = await Promise.all([
+          post(current.cookie, 'CALL_WAITER'), post(secondPhone.cookie, 'CALL_WAITER'),
+        ]);
+        assert.deepEqual(calls.map(r => r.status).sort(), [201, 409]);
+        const call = await calls.find(r => r.status === 201)!.json() as { id: string; sessionId: string };
+        assert.equal(call.sessionId, current.visitId);
+        assert.equal(await prisma.tableAction.count({
+          where: { restaurantId: a.id, tableId: table.id, sessionId: current.visitId, type: 'CALL_WAITER' },
+        }), 1);
+        assert.equal(await prisma.auditLog.count({ where: { entityId: call.id, action: 'table_action.create' } }), 1);
+        assert.equal((await prisma.tableAction.findUniqueOrThrow({ where: { id: oldAction.id } })).message, oldNote);
+        assert.equal(await prisma.order.count({ where: { sessionId: current.visitId } }), 0);
+      });
       await t.test(
         'customer names and note bodies remain solely in their business records, not operational audit',
         async () => {
